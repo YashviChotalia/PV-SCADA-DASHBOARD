@@ -2,6 +2,7 @@
 #include <Wire.h>
 #include "config.h"
 #include "device_state.h"
+#include "sensor_manager.h"
 
 /**
  * @brief Prints hardware mapping and system initialization banner over Serial.
@@ -37,24 +38,36 @@ void setup() {
     Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, I2C_BUS_SPEED_HZ);
     Serial.println("OK");
 
-    // 5. Hardware Safety Policy Check:
-    // Physical relays are kept unasserted (floating / default safe).
-    // INA219 sensors, Wi-Fi, and MQTT are deliberately uninitialized in this foundation phase.
-    Serial.println("[SAFETY] Relays remain unasserted (safe/inactive).");
-    Serial.println("[SAFETY] Sensors and networking bypassed in foundation phase.");
+    // 5. Initialize Sensor Acquisition Layer (TCA9548A + INA219 sensors)
+    Serial.println("[INIT] Initializing Sensor Manager...");
+    sensorManager.begin();
 
-    // 6. Transition to SAFE_STANDBY as per startup specification
+    // 6. Hardware Safety Policy Check:
+    // Physical relays are kept unasserted (floating / default safe).
+    // Wi-Fi, MQTT, and optimization logic are deliberately uninitialized in this phase.
+    Serial.println("[SAFETY] Relays remain unasserted (safe/inactive).");
+    Serial.println("[SAFETY] Networking and optimization logic bypassed in sensor phase.");
+
+    // 7. Transition to SAFE_STANDBY as per startup specification
     deviceStateManager.setState(DeviceState::SAFE_STANDBY);
     Serial.printf("[STATE] State transition: INITIALIZING -> %s\n", deviceStateManager.getStateStr());
     Serial.println("[SYSTEM] System entered SAFE_STANDBY successfully.");
 }
 
 void loop() {
-    // Non-blocking diagnostic heartbeat in SAFE_STANDBY
     static unsigned long lastHeartbeatMs = 0;
+    static unsigned long lastSensorReadMs = 0;
     unsigned long currentMs = millis();
 
-    if (currentMs - lastHeartbeatMs >= 5000) {
+    // 1. Periodic Sensor Acquisition (every 3000 ms)
+    if (currentMs - lastSensorReadMs >= 3000) {
+        lastSensorReadMs = currentMs;
+        sensorManager.readAllSensors();
+        sensorManager.printMeasurementsToSerial();
+    }
+
+    // 2. Periodic State Heartbeat (every 10000 ms)
+    if (currentMs - lastHeartbeatMs >= 10000) {
         lastHeartbeatMs = currentMs;
         Serial.printf("[HEARTBEAT] Uptime: %lu s | State: %s\n", 
                       currentMs / 1000, 
