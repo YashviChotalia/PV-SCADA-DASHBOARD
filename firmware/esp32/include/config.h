@@ -76,6 +76,45 @@ const uint8_t RELAY_PINS[NUM_RELAYS] = {
 };
 
 // =============================================================================
+// Wi-Fi Configuration Placeholders
+// (Keep actual credentials out of source control - replace with local config)
+// =============================================================================
+#ifndef WIFI_SSID
+#define WIFI_SSID "YOUR_WIFI_SSID_HERE"
+#endif
+
+#ifndef WIFI_PASSWORD
+#define WIFI_PASSWORD "YOUR_WIFI_PASSWORD_HERE"
+#endif
+
+#define WIFI_RECONNECT_INTERVAL_MS 5000
+
+// =============================================================================
+// EMQX MQTT Broker Configuration
+// =============================================================================
+#ifndef MQTT_BROKER_HOST
+#define MQTT_BROKER_HOST "broker.emqx.io" // Default public test broker or local IP
+#endif
+
+#ifndef MQTT_BROKER_PORT
+#define MQTT_BROKER_PORT 1883
+#endif
+
+#ifndef MQTT_CLIENT_USER
+#define MQTT_CLIENT_USER "" // Optional username
+#endif
+
+#ifndef MQTT_CLIENT_PASS
+#define MQTT_CLIENT_PASS "" // Optional password
+#endif
+
+// MQTT Topics & Publishing Intervals
+#define MQTT_TOPIC_TELEMETRY "PV/device/" DEVICE_ID "/telemetry"
+#define MQTT_TELEMETRY_INTERVAL_MS 3000 // Publish every 3 seconds
+#define MQTT_RECONNECT_INTERVAL_MS 5000 // Non-blocking reconnection interval
+#define MQTT_BUFFER_SIZE           1024 // Buffer for multi-panel JSON payloads
+
+// =============================================================================
 // Serial Communication
 // =============================================================================
 #define SERIAL_BAUD_RATE 115200
