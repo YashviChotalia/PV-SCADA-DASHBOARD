@@ -50,6 +50,7 @@ class DeviceState(str, Enum):
     INITIALIZING = "INITIALIZING"
     SAFE_STANDBY = "SAFE_STANDBY"
     RUNNING = "RUNNING"
+    RECONFIGURING = "RECONFIGURING"
     WARNING = "WARNING"
     FAULT_TRIPPED = "FAULT_TRIPPED"
     SAFE_SHUTDOWN = "SAFE_SHUTDOWN"
@@ -229,8 +230,8 @@ class DeviceStateMachine:
             self.topology_status = "INVALID"
             return False, f"Unexpected current ({self.metrics.current_a}A) detected while main relay is OPEN"
 
-        # 2. Relay feedback check
-        if self.metrics.relay_feedback_fault:
+        # 2. Relay feedback check (mismatch when relay contacts are closed/commanded)
+        if self.metrics.relay_feedback_fault and self.main_relay == RelayState.CLOSED:
             self.topology_status = "INVALID"
             return False, "Relay auxiliary contact feedback mismatch (RELAY_FEEDBACK_FAULT)"
 
@@ -435,7 +436,9 @@ class DeviceStateMachine:
 
     def handle_set_relay(self, relay_id: str, target_state_str: str) -> Tuple[str, str]:
         """
-        Evaluates relay actuation against protection interlocks (docs/device_protocol.md Section 5.1).
+        Evaluates relay actuation against protection interlocks (docs/device_protocol.md Section 5.1)
+        and executes the documented closing sequence:
+        RECONFIGURING -> BREAK -> DEAD_TIME -> MAKE -> VERIFY -> RUNNING.
         """
         normalized_state = target_state_str.upper()
         if normalized_state in ("CLOSE", "CLOSED"):
@@ -462,18 +465,64 @@ class DeviceStateMachine:
                 return "REJECTED", f"Interlock Active: Voltage ({self.metrics.voltage_v}V) is below safe closing limit ({UV_WARN_V}V)"
             if self.metrics.temperature_c > OT_WARN_C:
                 return "REJECTED", f"Interlock Active: Temperature ({self.metrics.temperature_c}°C) exceeds safe closing limit ({OT_WARN_C}°C)"
+            if self.metrics.sensor_fault:
+                return "REJECTED", "Interlock Active: Sensor fault present; cannot close relay"
 
-            # All interlocks passed: Close relay and enter RUNNING
+            # =========================================================================
+            # Sequential Reconfiguration Protocol:
+            # RECONFIGURING -> BREAK -> DEAD_TIME -> MAKE -> VERIFY -> RUNNING
+            # =========================================================================
+            # Step 1: Transition to RECONFIGURING
+            self.transition_to(DeviceState.RECONFIGURING, f"Starting reconfiguration sequence for {relay_id}")
+
+            # Step 2: BREAK - Isolate circuits before switching
+            logger.info("[RECONFIG] Phase 1/4 (BREAK): Ensuring relays are OPEN before contact make.")
+            self.main_relay = RelayState.OPEN
+            self.aux_relay = RelayState.OPEN
+
+            # Step 3: DEAD_TIME - Non-overlap guard delay (50ms)
+            logger.info("[RECONFIG] Phase 2/4 (DEAD_TIME): Executing dead-time contact delay.")
+            time.sleep(0.05)
+
+            # Step 4: MAKE - Actuate target relay contacts
+            logger.info(f"[RECONFIG] Phase 3/4 (MAKE): Closing contacts for {relay_id}.")
             self.main_relay = RelayState.CLOSED
             self.aux_relay = RelayState.CLOSED
-            self.transition_to(DeviceState.RUNNING, f"Relay {relay_id} closed by command")
-            return "SUCCESS", f"Relay {relay_id} successfully closed. System transitioned to RUNNING."
+
+            # Step 5: VERIFY - Check relay feedback, sensor health, and topology validity
+            logger.info("[RECONFIG] Phase 4/4 (VERIFY): Validating contact feedback, sensor health, and topology...")
+            if self.metrics.relay_feedback_fault:
+                verify_err = "Relay auxiliary contact feedback mismatch"
+            elif self.metrics.sensor_fault:
+                verify_err = "Sensor acquisition fault during contact verification"
+            else:
+                topo_ok, topo_msg = self.validate_topology()
+                if not topo_ok:
+                    verify_err = f"Post-make topology invalid: {topo_msg}"
+                else:
+                    verify_err = None
+
+            if verify_err:
+                # Verification failed: Force both relays OPEN and transition to FAULT_TRIPPED
+                logger.error(f"[RECONFIG] VERIFY FAILED: {verify_err}. Forcing relays OPEN.")
+                self.main_relay = RelayState.OPEN
+                self.aux_relay = RelayState.OPEN
+                self.trip_status = TripStatus.TRIPPED
+                self.transition_to(DeviceState.FAULT_TRIPPED, f"Reconfiguration VERIFY failed: {verify_err}")
+                return "FAILED", f"Reconfiguration failed during VERIFY phase: {verify_err}. Relays forced OPEN."
+
+            # Step 6: RUNNING - Transition to normal operation
+            self.transition_to(DeviceState.RUNNING, f"Reconfiguration verified: Relay {relay_id} successfully closed")
+            self.update_metrics()
+            return "SUCCESS", f"Relay {relay_id} successfully closed following RECONFIGURING sequence. System transitioned to RUNNING."
 
         else:
             # OPEN command: Always permitted
             self.main_relay = RelayState.OPEN
-            if self.current_state == DeviceState.RUNNING or self.current_state == DeviceState.WARNING:
+            self.aux_relay = RelayState.OPEN
+            if self.current_state in (DeviceState.RUNNING, DeviceState.WARNING, DeviceState.RECONFIGURING):
                 self.transition_to(DeviceState.SAFE_STANDBY, f"Relay {relay_id} opened by command")
+            self.update_metrics()
             return "SUCCESS", f"Relay {relay_id} successfully opened."
 
     def handle_emergency_stop(self) -> Tuple[str, str]:
@@ -677,7 +726,7 @@ class DeviceSimulator:
 
             status, message = self.fsm.handle_set_relay(relay_id, target_state)
             self.send_ack(command_id, action_upper, status, message, int(time.time() * 1000) - start_time_ms)
-            if status == "SUCCESS":
+            if status in ("SUCCESS", "FAILED"):
                 self.publish_state()
 
         # 2. EMERGENCY_STOP
