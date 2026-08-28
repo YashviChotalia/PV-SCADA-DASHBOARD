@@ -24,7 +24,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import paho.mqtt.client as mqtt
@@ -618,6 +618,43 @@ class DeviceStateMachine:
         }
         return alarm_payload
 
+    def check_pre_close_interlocks(self) -> Tuple[bool, str]:
+        """
+        Evaluates pre-execution safety interlocks before contact actuation begins (Section 5.1 & Req #2).
+        Returns (is_allowed, reason).
+        """
+        now = time.time()
+        # Interlock 0: Communication & Sensor freshness checks (Req #2)
+        if not self.is_sensor_fresh(now):
+            return False, "Interlock Active: Sensor data is stale or invalid; cannot close relay"
+        if not self.is_modbus_alive(now):
+            return False, "Interlock Active: Modbus communication is offline; cannot close relay"
+        if not self.is_backend_alive(now):
+            return False, "Interlock Active: Backend connection is offline; cannot execute supervisory close"
+        if not self.is_mqtt_alive(now):
+            return False, "Interlock Active: MQTT communication is lost; cannot close relay"
+
+        # Interlock 1: Forbidden device states
+        if self.current_state in (DeviceState.FAULT_TRIPPED, DeviceState.SAFE_SHUTDOWN, DeviceState.INITIALIZING):
+            return False, f"Interlock Active: Cannot close relay while device is in {self.current_state.value} state"
+
+        # Interlock 2: Topology validation check
+        is_valid_topo, topo_reason = self.validate_topology()
+        if not is_valid_topo:
+            return False, f"Interlock Active: Topology validation failed ({topo_reason})"
+
+        # Interlock 3: Parametric boundary checks (cannot close into an active warning or trip level)
+        if self.metrics.voltage_v > OV_WARN_V:
+            return False, f"Interlock Active: Voltage ({self.metrics.voltage_v}V) exceeds safe closing limit ({OV_WARN_V}V)"
+        if self.metrics.voltage_v < UV_WARN_V:
+            return False, f"Interlock Active: Voltage ({self.metrics.voltage_v}V) is below safe closing limit ({UV_WARN_V}V)"
+        if self.metrics.temperature_c > OT_WARN_C:
+            return False, f"Interlock Active: Temperature ({self.metrics.temperature_c}°C) exceeds safe closing limit ({OT_WARN_C}°C)"
+        if self.metrics.sensor_fault or not self.sensor_healthy:
+            return False, "Interlock Active: Sensor fault present; cannot close relay"
+
+        return True, "All pre-close safety interlocks passed."
+
     def handle_set_relay(self, relay_id: str, target_state_str: str) -> Tuple[str, str]:
         """
         Evaluates relay actuation against protection interlocks (docs/device_protocol.md Section 5.1 & Req #2)
@@ -630,39 +667,13 @@ class DeviceStateMachine:
         elif normalized_state == "OPEN":
             target_relay = RelayState.OPEN
         else:
-            return "INVALID_PARAMS", f"Invalid target_state '{target_state_str}' (must be OPEN or CLOSE)"
+            return "REJECTED", f"Invalid target_state '{target_state_str}' (must be OPEN or CLOSE)"
 
         if target_relay == RelayState.CLOSED:
-            now = time.time()
-
-            # Interlock 0: Communication & Sensor freshness checks (Req #2)
-            if not self.is_sensor_fresh(now):
-                return "REJECTED", "Interlock Active: Sensor data is stale or invalid; cannot close relay"
-            if not self.is_modbus_alive(now):
-                return "REJECTED", "Interlock Active: Modbus communication is offline; cannot close relay"
-            if not self.is_backend_alive(now):
-                return "REJECTED", "Interlock Active: Backend connection is offline; cannot execute supervisory close"
-            if not self.is_mqtt_alive(now):
-                return "REJECTED", "Interlock Active: MQTT communication is lost; cannot close relay"
-
-            # Interlock 1: Forbidden device states
-            if self.current_state in (DeviceState.FAULT_TRIPPED, DeviceState.SAFE_SHUTDOWN, DeviceState.INITIALIZING):
-                return "REJECTED", f"Interlock Active: Cannot close relay while device is in {self.current_state.value} state"
-
-            # Interlock 2: Topology validation check
-            is_valid_topo, topo_reason = self.validate_topology()
-            if not is_valid_topo:
-                return "REJECTED", f"Interlock Active: Topology validation failed ({topo_reason})"
-
-            # Interlock 3: Parametric boundary checks (cannot close into an active warning or trip level)
-            if self.metrics.voltage_v > OV_WARN_V:
-                return "REJECTED", f"Interlock Active: Voltage ({self.metrics.voltage_v}V) exceeds safe closing limit ({OV_WARN_V}V)"
-            if self.metrics.voltage_v < UV_WARN_V:
-                return "REJECTED", f"Interlock Active: Voltage ({self.metrics.voltage_v}V) is below safe closing limit ({UV_WARN_V}V)"
-            if self.metrics.temperature_c > OT_WARN_C:
-                return "REJECTED", f"Interlock Active: Temperature ({self.metrics.temperature_c}°C) exceeds safe closing limit ({OT_WARN_C}°C)"
-            if self.metrics.sensor_fault or not self.sensor_healthy:
-                return "REJECTED", "Interlock Active: Sensor fault present; cannot close relay"
+            # Pre-execution safety interlocks check
+            can_close, reason = self.check_pre_close_interlocks()
+            if not can_close:
+                return "REJECTED", reason
 
             # =========================================================================
             # Sequential Reconfiguration Protocol:
@@ -710,12 +721,12 @@ class DeviceStateMachine:
                 self.aux_relay = RelayState.OPEN
                 self.trip_status = TripStatus.TRIPPED
                 self.transition_to(DeviceState.FAULT_TRIPPED, f"Reconfiguration VERIFY failed: {verify_err}")
-                return "FAILED", f"Reconfiguration failed during VERIFY phase: {verify_err}. Relays forced OPEN."
+                return "FAULT", f"Reconfiguration failed during VERIFY phase: {verify_err}. Relays forced OPEN."
 
             # Step 6: RUNNING - Transition to normal operation
             self.transition_to(DeviceState.RUNNING, f"Reconfiguration verified: Relay {relay_id} successfully closed")
             self.update_metrics()
-            return "SUCCESS", f"Relay {relay_id} successfully closed following RECONFIGURING sequence. System transitioned to RUNNING."
+            return "VERIFIED", f"Relay {relay_id} successfully closed following RECONFIGURING sequence. System transitioned to RUNNING."
 
         else:
             # OPEN command: Always permitted
@@ -724,14 +735,14 @@ class DeviceStateMachine:
             if self.current_state in (DeviceState.RUNNING, DeviceState.WARNING, DeviceState.RECONFIGURING):
                 self.transition_to(DeviceState.SAFE_STANDBY, f"Relay {relay_id} opened by command")
             self.update_metrics()
-            return "SUCCESS", f"Relay {relay_id} successfully opened."
+            return "VERIFIED", f"Relay {relay_id} successfully opened."
 
     def handle_emergency_stop(self) -> Tuple[str, str]:
         """E-Stop safety action: Forces relays OPEN and moves to SAFE_SHUTDOWN."""
         self.main_relay = RelayState.OPEN
         self.aux_relay = RelayState.OPEN
         self.transition_to(DeviceState.SAFE_SHUTDOWN, "Emergency Stop triggered")
-        return "SUCCESS", "Emergency Stop executed. Relays forced OPEN. System entered SAFE_SHUTDOWN."
+        return "VERIFIED", "Emergency Stop executed. Relays forced OPEN. System entered SAFE_SHUTDOWN."
 
     def handle_reset_fault(self) -> Tuple[str, str]:
         """
@@ -757,12 +768,12 @@ class DeviceStateMachine:
 
             self.trip_status = TripStatus.NORMAL
             self.transition_to(DeviceState.SAFE_STANDBY, "Fault cleared by operator after metric verification")
-            return "SUCCESS", "Fault reset acknowledged. System transitioned to SAFE_STANDBY."
+            return "VERIFIED", "Fault reset acknowledged. System transitioned to SAFE_STANDBY."
 
         elif self.current_state == DeviceState.SAFE_SHUTDOWN:
             return "REJECTED", "Cannot reset fault from SAFE_SHUTDOWN (requires system restart/clearing E-Stop)."
         else:
-            return "SUCCESS", f"No active fault present; device remains in {self.current_state.value}."
+            return "VERIFIED", f"No active fault present; device remains in {self.current_state.value}."
 
     def handle_reboot(self) -> Tuple[str, str]:
         """Simulates software reboot lifecycle: INITIALIZING -> SAFE_STANDBY."""
@@ -772,7 +783,7 @@ class DeviceStateMachine:
         self.current_state = DeviceState.INITIALIZING
         time.sleep(0.3)
         self.initialize_system()
-        return "SUCCESS", "Device reboot completed successfully. System returned to SAFE_STANDBY."
+        return "VERIFIED", "Device reboot completed successfully. System returned to SAFE_STANDBY."
 
     def get_state_payload(self, is_online: bool = True) -> Dict[str, Any]:
         """Generates the documented state JSON payload (docs/mqtt_contract.md Section 3.2)."""
@@ -839,6 +850,7 @@ class DeviceSimulator:
         # Bounded Command History for Deduplication (Requirement #3)
         self.processed_command_ids: OrderedDict[str, float] = OrderedDict()
         self._last_ack: Optional[Dict[str, Any]] = None
+        self.published_acks: List[Dict[str, Any]] = []
 
     def record_processed_command(self, command_id: str) -> None:
         """Stores commandId in a bounded LRU cache to prevent replay attacks."""
@@ -859,25 +871,25 @@ class DeviceSimulator:
 
         # 1. Validate commandId exists and is non-empty
         if "commandId" not in data or data["commandId"] is None:
-            return False, "INVALID_PARAMS", "Missing commandId", "UNKNOWN"
+            return False, "REJECTED", "Missing commandId", "UNKNOWN"
         command_id = str(data["commandId"]).strip()
         if not command_id:
-            return False, "INVALID_PARAMS", "Missing or empty commandId", "UNKNOWN"
+            return False, "REJECTED", "Missing or empty commandId", "UNKNOWN"
 
         # 2. Validate timestamp exists and is numeric
         if "timestamp" not in data or data["timestamp"] is None:
-            return False, "INVALID_PARAMS", "Missing timestamp", command_id
+            return False, "REJECTED", "Missing timestamp", command_id
         ts_val = data["timestamp"]
         if not isinstance(ts_val, (int, float)) or isinstance(ts_val, bool):
-            return False, "INVALID_PARAMS", "Invalid timestamp format (must be numeric milliseconds)", command_id
+            return False, "REJECTED", "Invalid timestamp format (must be numeric milliseconds)", command_id
         cmd_ts_ms = int(ts_val)
 
         # 3. Validate TTL exists and is numeric
         if "ttl" not in data or data["ttl"] is None:
-            return False, "INVALID_PARAMS", "Missing TTL", command_id
+            return False, "REJECTED", "Missing TTL", command_id
         ttl_val = data["ttl"]
         if not isinstance(ttl_val, (int, float)) or isinstance(ttl_val, bool) or ttl_val <= 0:
-            return False, "INVALID_PARAMS", "Invalid TTL format (must be positive numeric milliseconds)", command_id
+            return False, "REJECTED", "Invalid TTL format (must be positive numeric milliseconds)", command_id
         cmd_ttl_ms = int(ttl_val)
 
         # 4. Validate TTL upper bound limit
@@ -905,17 +917,18 @@ class DeviceSimulator:
 
         return True, "SUCCESS", "Command freshness validated", command_id
 
-    def process_command(self, payload: Any) -> Dict[str, Any]:
-        """Direct execution interface for commands (used by MQTT receiver and automated tests)."""
+    def process_command(self, payload: Any) -> List[Dict[str, Any]]:
+        """Direct execution interface for commands, returning all published ACKs for this command."""
         start_time_ms = int(time.time() * 1000)
         if isinstance(payload, dict):
             payload_str = json.dumps(payload)
         else:
             payload_str = str(payload)
 
+        start_ack_count = len(self.published_acks)
         self._last_ack = None
         self._process_command(payload_str, start_time_ms)
-        return self._last_ack or {}
+        return self.published_acks[start_ack_count:]
 
     def _setup_client(self) -> None:
         """Initializes the Paho MQTT client with LWT and callbacks."""
@@ -972,7 +985,7 @@ class DeviceSimulator:
             self._process_command(payload_str, start_time_ms)
 
     def _process_command(self, payload_str: str, start_time_ms: int) -> None:
-        """Parses, validates freshness/replay, and routes commands to the local safety state machine."""
+        """Parses, validates freshness/replay, and routes commands with lifecycle ACKs (Requirement #4)."""
         now = time.time()
         self.fsm.last_mqtt_activity_time = now
 
@@ -980,24 +993,24 @@ class DeviceSimulator:
             data = json.loads(payload_str)
         except json.JSONDecodeError as err:
             logger.error(f"[COMMAND] Malformed JSON: {err}")
-            self.send_ack("UNKNOWN", "UNKNOWN", "INVALID_PARAMS", f"Malformed JSON: {err}", int(time.time() * 1000) - start_time_ms)
+            self.send_ack("UNKNOWN", "UNKNOWN", "REJECTED", f"Malformed JSON: {err}", int(time.time() * 1000) - start_time_ms)
             return
 
         if not isinstance(data, dict):
             logger.error("[COMMAND] Payload must be a JSON object")
-            self.send_ack("UNKNOWN", "UNKNOWN", "INVALID_PARAMS", "Payload must be a JSON object", int(time.time() * 1000) - start_time_ms)
+            self.send_ack("UNKNOWN", "UNKNOWN", "REJECTED", "Payload must be a JSON object", int(time.time() * 1000) - start_time_ms)
             return
 
         action = data.get("type") or data.get("action") or "UNKNOWN"
         action_str = str(action).upper()
 
         # =====================================================================
-        # Requirement #3: Command Freshness, TTL, Clock Skew & Replay Validation
+        # Requirement #3 & #4: Command Freshness, TTL, Clock Skew & Replay Validation
         # =====================================================================
         is_fresh, fresh_status, fresh_msg, command_id = self.validate_command_freshness(data, start_time_ms)
         if not is_fresh:
             logger.warning(f"[COMMAND_REJECTED] commandId={command_id}, action={action_str}: {fresh_msg}")
-            self.send_ack(command_id, action_str, fresh_status, fresh_msg, int(time.time() * 1000) - start_time_ms)
+            self.send_ack(command_id, action_str, "REJECTED", fresh_msg, int(time.time() * 1000) - start_time_ms)
             return
 
         # Record valid commandId in deduplication cache
@@ -1006,7 +1019,7 @@ class DeviceSimulator:
         # Validate action/type field
         if not action or action == "UNKNOWN":
             logger.error(f"[COMMAND] Missing action/type in command {command_id}")
-            self.send_ack(command_id, "UNKNOWN", "INVALID_PARAMS", "Missing command action/type field", int(time.time() * 1000) - start_time_ms)
+            self.send_ack(command_id, "UNKNOWN", "REJECTED", "Missing command action/type field", int(time.time() * 1000) - start_time_ms)
             return
 
         action_upper = action_str
@@ -1020,47 +1033,102 @@ class DeviceSimulator:
             self.send_ack(command_id, action_upper, "REJECTED", "Supervisory command rejected: Backend/Gateway connection is offline", int(time.time() * 1000) - start_time_ms)
             return
 
+        # =====================================================================
+        # Command Execution Lifecycle (ACCEPTED -> EXECUTING -> VERIFIED / FAULT)
+        # =====================================================================
+
         # 1. SET_RELAY
         if action_upper == "SET_RELAY":
             relay_id = params.get("relay_id") or params.get("relayId") or data.get("relay_id") or "main_relay"
             target_state = params.get("target_state") or params.get("state") or data.get("target_state") or ""
+            normalized_target = str(target_state).upper()
 
-            if not target_state:
-                self.send_ack(command_id, action_upper, "INVALID_PARAMS", "SET_RELAY requires target_state (OPEN or CLOSE)", int(time.time() * 1000) - start_time_ms)
+            if normalized_target not in ("OPEN", "CLOSE", "CLOSED"):
+                self.send_ack(command_id, action_upper, "REJECTED", "SET_RELAY requires valid target_state (OPEN or CLOSE)", int(time.time() * 1000) - start_time_ms)
                 return
 
-            status, message = self.fsm.handle_set_relay(relay_id, target_state)
-            self.send_ack(command_id, action_upper, status, message, int(time.time() * 1000) - start_time_ms)
-            if status in ("SUCCESS", "FAILED"):
+            if normalized_target in ("CLOSE", "CLOSED"):
+                # Pre-execution safety interlocks check (Section 5.1 & Req #2)
+                can_close, reason = self.fsm.check_pre_close_interlocks()
+                if not can_close:
+                    logger.warning(f"[COMMAND_REJECTED] {reason}")
+                    self.send_ack(command_id, action_upper, "REJECTED", reason, int(time.time() * 1000) - start_time_ms)
+                    return
+
+                # Pre-execution safety checks passed -> publish ACCEPTED and EXECUTING
+                self.send_ack(command_id, action_upper, "ACCEPTED", f"SET_RELAY CLOSE command accepted for {relay_id}", int(time.time() * 1000) - start_time_ms)
+                self.send_ack(command_id, action_upper, "EXECUTING", f"Executing reconfiguration sequence (BREAK -> DEAD_TIME -> MAKE -> VERIFY) for {relay_id}...", int(time.time() * 1000) - start_time_ms)
+
+                status, message = self.fsm.handle_set_relay(relay_id, target_state)
+                if status in ("FAILED", "FAULT"):
+                    self.send_ack(command_id, action_upper, "FAULT", message, int(time.time() * 1000) - start_time_ms)
+                else:
+                    self.send_ack(command_id, action_upper, "VERIFIED", message, int(time.time() * 1000) - start_time_ms)
+                self.publish_state()
+            else:
+                # OPEN
+                self.send_ack(command_id, action_upper, "ACCEPTED", f"SET_RELAY OPEN command accepted for {relay_id}", int(time.time() * 1000) - start_time_ms)
+                self.send_ack(command_id, action_upper, "EXECUTING", f"Opening relay {relay_id}...", int(time.time() * 1000) - start_time_ms)
+                status, message = self.fsm.handle_set_relay(relay_id, target_state)
+                self.send_ack(command_id, action_upper, "VERIFIED", message, int(time.time() * 1000) - start_time_ms)
                 self.publish_state()
 
         # 2. EMERGENCY_STOP
         elif action_upper == "EMERGENCY_STOP":
+            self.send_ack(command_id, action_upper, "ACCEPTED", "Emergency Stop command accepted", int(time.time() * 1000) - start_time_ms)
+            self.send_ack(command_id, action_upper, "EXECUTING", "Executing Emergency Stop sequence...", int(time.time() * 1000) - start_time_ms)
             status, message = self.fsm.handle_emergency_stop()
-            self.send_ack(command_id, action_upper, status, message, int(time.time() * 1000) - start_time_ms)
+            self.send_ack(command_id, action_upper, "VERIFIED", message, int(time.time() * 1000) - start_time_ms)
             self.publish_state()
 
         # 3. RESET_FAULT
         elif action_upper == "RESET_FAULT":
+            if self.fsm.current_state == DeviceState.SAFE_SHUTDOWN:
+                self.send_ack(command_id, action_upper, "REJECTED", "Cannot reset fault from SAFE_SHUTDOWN (requires system restart/clearing E-Stop).", int(time.time() * 1000) - start_time_ms)
+                return
+
+            if self.fsm.current_state == DeviceState.FAULT_TRIPPED:
+                now = time.time()
+                if (
+                    self.fsm.metrics.voltage_v > OV_WARN_V
+                    or self.fsm.metrics.voltage_v < UV_WARN_V
+                    or self.fsm.metrics.current_a > OC_WARN_A
+                    or self.fsm.metrics.current_a < RC_WARN_A
+                    or self.fsm.metrics.temperature_c > OT_WARN_C
+                    or self.fsm.metrics.sensor_fault
+                ):
+                    self.send_ack(command_id, action_upper, "REJECTED", "Cannot reset fault: Operating metrics are still outside safe thresholds.", int(time.time() * 1000) - start_time_ms)
+                    return
+
+                if (now - self.fsm.last_safe_metrics_time) < FAULT_RESET_STABILIZATION_SEC:
+                    remaining = round(FAULT_RESET_STABILIZATION_SEC - (now - self.fsm.last_safe_metrics_time), 1)
+                    self.send_ack(command_id, action_upper, "REJECTED", f"Cannot reset fault: Awaiting metric stabilization window ({remaining}s remaining).", int(time.time() * 1000) - start_time_ms)
+                    return
+
+            self.send_ack(command_id, action_upper, "ACCEPTED", "Fault reset command accepted", int(time.time() * 1000) - start_time_ms)
+            self.send_ack(command_id, action_upper, "EXECUTING", "Clearing fault and stabilizing system...", int(time.time() * 1000) - start_time_ms)
             status, message = self.fsm.handle_reset_fault()
-            self.send_ack(command_id, action_upper, status, message, int(time.time() * 1000) - start_time_ms)
-            if status == "SUCCESS":
-                self.publish_state()
+            self.send_ack(command_id, action_upper, "VERIFIED", message, int(time.time() * 1000) - start_time_ms)
+            self.publish_state()
 
         # 4. REBOOT
         elif action_upper == "REBOOT":
+            self.send_ack(command_id, action_upper, "ACCEPTED", "Reboot command accepted", int(time.time() * 1000) - start_time_ms)
+            self.send_ack(command_id, action_upper, "EXECUTING", "Rebooting device...", int(time.time() * 1000) - start_time_ms)
             status, message = self.fsm.handle_reboot()
-            self.send_ack(command_id, action_upper, status, message, int(time.time() * 1000) - start_time_ms)
+            self.send_ack(command_id, action_upper, "VERIFIED", message, int(time.time() * 1000) - start_time_ms)
             self.publish_state()
 
         # 5. INJECT_FAULT / SET_METRICS (Simulation & Testing Hook)
         elif action_upper in ("INJECT_FAULT", "SET_METRICS"):
+            self.send_ack(command_id, action_upper, "ACCEPTED", "Fault injection command accepted", int(time.time() * 1000) - start_time_ms)
+            self.send_ack(command_id, action_upper, "EXECUTING", "Applying simulated metrics and fault conditions...", int(time.time() * 1000) - start_time_ms)
             self._handle_fault_injection(command_id, action_upper, params, start_time_ms)
 
         # Unsupported command
         else:
             logger.warning(f"[COMMAND] Unsupported action '{action}'")
-            self.send_ack(command_id, action, "INVALID_PARAMS", f"Unsupported command action '{action}'", int(time.time() * 1000) - start_time_ms)
+            self.send_ack(command_id, action, "REJECTED", f"Unsupported command action '{action}'", int(time.time() * 1000) - start_time_ms)
 
     def _handle_fault_injection(self, command_id: str, action: str, params: Dict[str, Any], start_time_ms: int) -> None:
         """Dynamically updates metrics to simulate electrical anomalies and test trip logic."""
@@ -1133,7 +1201,7 @@ class DeviceSimulator:
             f"ModbusAlive={self.fsm.is_modbus_alive()}, BackendAlive={self.fsm.is_backend_alive()}"
         )
         logger.info(f"[SIM_INJECT] {msg}")
-        self.send_ack(command_id, action, "SUCCESS", msg, int(time.time() * 1000) - start_time_ms)
+        self.send_ack(command_id, action, "VERIFIED", msg, int(time.time() * 1000) - start_time_ms)
 
     def publish_state(self) -> bool:
         """Publishes device state to PV/device/{deviceId}/state (Retained, QoS 1)."""
@@ -1193,6 +1261,7 @@ class DeviceSimulator:
             "current_state": self.fsm.current_state.value,
         }
         self._last_ack = ack_payload
+        self.published_acks.append(ack_payload)
 
         if not self.client or not self.is_connected:
             return False
