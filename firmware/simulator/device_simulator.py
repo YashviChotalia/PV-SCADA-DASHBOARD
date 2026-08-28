@@ -73,6 +73,125 @@ class AlarmSeverity(str, Enum):
 
 
 # =============================================================================
+# Modbus Protocol Enums & Constants (Requirement #5)
+# =============================================================================
+class ModbusCommsHealth(int, Enum):
+    BAD = 0
+    DEGRADED = 1
+    GOOD = 2
+
+
+class ModbusSiteMode(int, Enum):
+    NORMAL = 0
+    MAINTENANCE = 1
+    FAULT_SAFE = 2
+
+
+class ModbusTopology(int, Enum):
+    SERIES = 0
+    PARALLEL = 1
+    THREE_S_TWO_P = 2
+    BYPASS_MODE = 3
+
+
+class ModbusQuality(int, Enum):
+    GOOD = 0
+    UNCERTAIN = 1
+    BAD = 2
+    STALE = 3
+    OUT_OF_RANGE = 4
+    ESTIMATED = 5
+
+
+class ModbusPanelStatus(int, Enum):
+    ACTIVE = 0
+    BYPASSED = 1
+    ISOLATED = 2
+    FAULT = 3
+
+
+class ModbusSwitchFault(int, Enum):
+    OK = 0
+    COMMANDED_NOT_ACTUAL = 1
+    TIMEOUT = 2
+    CONTACT_FAIL = 3
+
+
+class ModbusOptTrigger(int, Enum):
+    NONE = 0
+    MISMATCH_DETECTED = 1
+    PERIODIC_REEVAL = 2
+
+
+class ModbusOptValidation(int, Enum):
+    PENDING = 0
+    SUCCESS = 1
+    ROLLBACK = 2
+    FAULT_SAFE = 3
+
+
+class ModbusCmdStatus(int, Enum):
+    IDLE = 0
+    RECEIVED = 1
+    VALIDATING = 2
+    EXECUTING = 3
+    ACCEPTED = 4
+    REJECTED = 5
+
+
+class ModbusRejectReason(int, Enum):
+    NONE = 0
+    INVALID_STATE = 1
+    INSUFFICIENT_GAIN = 2
+    INTERLOCK = 3
+    AUTH_FAIL = 4
+
+
+# =============================================================================
+# Modbus Encoding / Decoding Utilities (Requirement #5)
+# =============================================================================
+def encode_uint16(val: float, scale: float = 1.0) -> int:
+    """Encodes a numeric value to a scaled 16-bit unsigned integer (0..65535)."""
+    int_val = int(round(val * scale))
+    return max(0, min(65535, int_val)) & 0xFFFF
+
+
+def decode_uint16(raw: int, scale: float = 1.0) -> float:
+    """Decodes a 16-bit unsigned register value with scaling."""
+    return (raw & 0xFFFF) / scale
+
+
+def encode_int16(val: float, scale: float = 1.0) -> int:
+    """Encodes a numeric value to a signed 16-bit two's complement integer."""
+    int_val = int(round(val * scale))
+    if int_val < 0:
+        int_val = (int_val + 0x10000) & 0xFFFF
+    return int_val & 0xFFFF
+
+
+def decode_int16(raw: int, scale: float = 1.0) -> float:
+    """Decodes a 16-bit signed register value with scaling."""
+    val = raw & 0xFFFF
+    if val >= 0x8000:
+        val -= 0x10000
+    return val / scale
+
+
+def encode_uint32(val: float, scale: float = 1.0) -> Tuple[int, int]:
+    """Encodes a 32-bit unsigned value across two registers in Big-Endian word order (High, Low)."""
+    int_val = int(round(val * scale)) & 0xFFFFFFFF
+    high_word = (int_val >> 16) & 0xFFFF
+    low_word = int_val & 0xFFFF
+    return high_word, low_word
+
+
+def decode_uint32(high_word: int, low_word: int, scale: float = 1.0) -> float:
+    """Decodes two 16-bit registers in Big-Endian order into a 32-bit float value."""
+    int_val = ((high_word & 0xFFFF) << 16) | (low_word & 0xFFFF)
+    return int_val / scale
+
+
+# =============================================================================
 # Protection Threshold Constants (docs/device_protocol.md Section 3)
 # =============================================================================
 # Over-Voltage: warning > 52.0 V, trip > 58.0 V, persistence 50 ms
@@ -242,6 +361,18 @@ class DeviceStateMachine:
 
         # Alarm Sequence Counter
         self._alarm_counter = 0
+
+        # Modbus Register Map & State (Requirement #5)
+        self.active_topology: ModbusTopology = ModbusTopology.SERIES
+        self.relay_cycles: Dict[int, int] = {k: 0 for k in range(1, 16)}
+        self.cmd_requested_topology: int = 0
+        self.cmd_request_id: int = 0
+        self.cmd_status: ModbusCmdStatus = ModbusCmdStatus.IDLE
+        self.cmd_reject_reason: ModbusRejectReason = ModbusRejectReason.NONE
+        self.opt_trigger: ModbusOptTrigger = ModbusOptTrigger.NONE
+        self.opt_validation_result: ModbusOptValidation = ModbusOptValidation.SUCCESS
+        self.opt_gpred: float = 0.0
+        self.opt_gmeas: float = 0.0
 
     def generate_alarm_id(self) -> str:
         self._alarm_counter += 1
@@ -577,6 +708,10 @@ class DeviceStateMachine:
 
     def _execute_trip(self, alarm_type: str, description: str, trigger_value: float, threshold_value: float) -> Dict[str, Any]:
         """Trips the hardware: forces relays OPEN and transitions to FAULT_TRIPPED."""
+        if self.main_relay == RelayState.CLOSED:
+            self.relay_cycles[1] = self.relay_cycles.get(1, 0) + 1
+        if self.aux_relay == RelayState.CLOSED:
+            self.relay_cycles[2] = self.relay_cycles.get(2, 0) + 1
         self.main_relay = RelayState.OPEN
         self.aux_relay = RelayState.OPEN
         self.trip_status = TripStatus.TRIPPED
@@ -599,6 +734,10 @@ class DeviceStateMachine:
 
     def _execute_sensor_fault_trip(self) -> Dict[str, Any]:
         """Critical sensor failure: forces relays OPEN and transitions to SAFE_SHUTDOWN."""
+        if self.main_relay == RelayState.CLOSED:
+            self.relay_cycles[1] = self.relay_cycles.get(1, 0) + 1
+        if self.aux_relay == RelayState.CLOSED:
+            self.relay_cycles[2] = self.relay_cycles.get(2, 0) + 1
         self.main_relay = RelayState.OPEN
         self.aux_relay = RelayState.OPEN
         self.transition_to(DeviceState.SAFE_SHUTDOWN, "CRITICAL: Sensor acquisition failure / out of range")
@@ -684,6 +823,10 @@ class DeviceStateMachine:
 
             # Step 2: BREAK - Isolate circuits before switching
             logger.info("[RECONFIG] Phase 1/4 (BREAK): Ensuring relays are OPEN before contact make.")
+            if self.main_relay == RelayState.CLOSED:
+                self.relay_cycles[1] = self.relay_cycles.get(1, 0) + 1
+            if self.aux_relay == RelayState.CLOSED:
+                self.relay_cycles[2] = self.relay_cycles.get(2, 0) + 1
             self.main_relay = RelayState.OPEN
             self.aux_relay = RelayState.OPEN
 
@@ -695,6 +838,8 @@ class DeviceStateMachine:
             logger.info(f"[RECONFIG] Phase 3/4 (MAKE): Closing contacts for {relay_id}.")
             self.main_relay = RelayState.CLOSED
             self.aux_relay = RelayState.CLOSED
+            self.relay_cycles[1] = self.relay_cycles.get(1, 0) + 1
+            self.relay_cycles[2] = self.relay_cycles.get(2, 0) + 1
 
             # Step 5: VERIFY - Check relay feedback, sensor health, and topology validity
             logger.info("[RECONFIG] Phase 4/4 (VERIFY): Validating contact feedback, sensor health, and topology...")
@@ -719,6 +864,8 @@ class DeviceStateMachine:
                 logger.error(f"[RECONFIG] VERIFY FAILED: {verify_err}. Forcing relays OPEN.")
                 self.main_relay = RelayState.OPEN
                 self.aux_relay = RelayState.OPEN
+                self.relay_cycles[1] = self.relay_cycles.get(1, 0) + 1
+                self.relay_cycles[2] = self.relay_cycles.get(2, 0) + 1
                 self.trip_status = TripStatus.TRIPPED
                 self.transition_to(DeviceState.FAULT_TRIPPED, f"Reconfiguration VERIFY failed: {verify_err}")
                 return "FAULT", f"Reconfiguration failed during VERIFY phase: {verify_err}. Relays forced OPEN."
@@ -730,6 +877,10 @@ class DeviceStateMachine:
 
         else:
             # OPEN command: Always permitted
+            if self.main_relay == RelayState.CLOSED:
+                self.relay_cycles[1] = self.relay_cycles.get(1, 0) + 1
+            if self.aux_relay == RelayState.CLOSED:
+                self.relay_cycles[2] = self.relay_cycles.get(2, 0) + 1
             self.main_relay = RelayState.OPEN
             self.aux_relay = RelayState.OPEN
             if self.current_state in (DeviceState.RUNNING, DeviceState.WARNING, DeviceState.RECONFIGURING):
@@ -739,6 +890,10 @@ class DeviceStateMachine:
 
     def handle_emergency_stop(self) -> Tuple[str, str]:
         """E-Stop safety action: Forces relays OPEN and moves to SAFE_SHUTDOWN."""
+        if self.main_relay == RelayState.CLOSED:
+            self.relay_cycles[1] = self.relay_cycles.get(1, 0) + 1
+        if self.aux_relay == RelayState.CLOSED:
+            self.relay_cycles[2] = self.relay_cycles.get(2, 0) + 1
         self.main_relay = RelayState.OPEN
         self.aux_relay = RelayState.OPEN
         self.transition_to(DeviceState.SAFE_SHUTDOWN, "Emergency Stop triggered")
@@ -784,6 +939,243 @@ class DeviceStateMachine:
         time.sleep(0.3)
         self.initialize_system()
         return "VERIFIED", "Device reboot completed successfully. System returned to SAFE_STANDBY."
+
+    # =========================================================================
+    # Modbus Register Map Implementation (Requirement #5)
+    # =========================================================================
+    def get_modbus_register(self, address: int) -> int:
+        """
+        Reads a 16-bit Modbus holding register matching the documented register map.
+        - 40001-40004: Block 1 - Site
+        - 40101-40108: Block 2 - Array
+        - 40200-40399: Block 3 - PVnn Per-Panel (10 regs/panel)
+        - 40400-40499: Block 4 - SW.Kn Switch/Relay (3 regs/switch)
+        - 40501-40505: Block 5 - Opt
+        - 40601-40604: Block 6 - Cmd
+        """
+        now = time.time()
+
+        # Block 1: SITE (base 40001)
+        if address == 40001:  # SITE.CommsHealth
+            if (
+                not self.is_sensor_fresh(now)
+                or not self.sensor_healthy
+                or self.metrics.sensor_fault
+                or not self.is_mqtt_alive(now)
+                or not self.is_modbus_alive(now)
+                or not self.is_backend_alive(now)
+            ):
+                return ModbusCommsHealth.BAD.value
+            return ModbusCommsHealth.GOOD.value
+
+        elif address == 40002:  # SITE.Mode
+            if self.current_state in (DeviceState.FAULT_TRIPPED, DeviceState.SAFE_SHUTDOWN, DeviceState.WARNING):
+                return ModbusSiteMode.FAULT_SAFE.value
+            elif self.current_state == DeviceState.RECONFIGURING:
+                return ModbusSiteMode.MAINTENANCE.value
+            else:
+                return ModbusSiteMode.NORMAL.value
+
+        elif address == 40003:  # SITE.TimeSync High 16-bit (Unix timestamp UTC)
+            return encode_uint32(now, 1.0)[0]
+
+        elif address == 40004:  # SITE.TimeSync Low 16-bit
+            return encode_uint32(now, 1.0)[1]
+
+        # Block 2: ARRAY (base 40101)
+        elif address == 40101:  # ARRAY.Vdc (scale /10)
+            return encode_uint16(self.metrics.voltage_v, 10.0)
+
+        elif address == 40102:  # ARRAY.Idc (scale /100)
+            return encode_uint16(self.metrics.current_a, 100.0)
+
+        elif address == 40103:  # ARRAY.Pdc High 16-bit (scale /10)
+            return encode_uint32(self.metrics.power_w, 10.0)[0]
+
+        elif address == 40104:  # ARRAY.Pdc Low 16-bit (scale /10)
+            return encode_uint32(self.metrics.power_w, 10.0)[1]
+
+        elif address == 40105:  # ARRAY.Topology.Active
+            return int(self.active_topology)
+
+        elif address == 40106:  # ARRAY.EnergyToday High 16-bit (1 Wh)
+            return encode_uint32(self.metrics.energy_wh, 1.0)[0]
+
+        elif address == 40107:  # ARRAY.EnergyToday Low 16-bit (1 Wh)
+            return encode_uint32(self.metrics.energy_wh, 1.0)[1]
+
+        elif address == 40108:  # ARRAY.Quality
+            if self.metrics.sensor_fault:
+                return ModbusQuality.BAD.value
+            elif not self.is_sensor_fresh(now):
+                return ModbusQuality.STALE.value
+            elif (
+                self.metrics.voltage_v > OV_TRIP_V
+                or self.metrics.voltage_v < UV_TRIP_V
+                or self.metrics.current_a > OC_TRIP_A
+                or self.metrics.current_a < RC_TRIP_A
+                or self.metrics.temperature_c > OT_TRIP_C
+            ):
+                return ModbusQuality.OUT_OF_RANGE.value
+            elif self.current_state == DeviceState.WARNING:
+                return ModbusQuality.UNCERTAIN.value
+            else:
+                return ModbusQuality.GOOD.value
+
+        # Block 3: PVnn Per-Panel (Start 40200, 10 regs/panel)
+        elif 40200 <= address < 40400:
+            panel_idx = ((address - 40200) // 10) + 1  # 1..N
+            reg_offset = (address - 40200) % 10
+
+            v_panel = self.metrics.voltage_v / 6.0
+            i_panel = self.metrics.current_a
+            p_panel = v_panel * i_panel
+            t_panel = self.metrics.temperature_c
+            h_panel = 100.0  # 100.0% -> 1000 in register
+
+            if reg_offset == 0:    # +0 PVnn.Vdc (/100)
+                return encode_uint16(v_panel, 100.0)
+            elif reg_offset == 1:  # +1 PVnn.Idc (/1000)
+                return encode_uint16(i_panel, 1000.0)
+            elif reg_offset == 2:  # +2 PVnn.Pdc High (/100)
+                return encode_uint32(p_panel, 100.0)[0]
+            elif reg_offset == 3:  # +3 PVnn.Pdc Low (/100)
+                return encode_uint32(p_panel, 100.0)[1]
+            elif reg_offset == 4:  # +4 PVnn.Temp (/10, INT16)
+                return encode_int16(t_panel, 10.0)
+            elif reg_offset == 5:  # +5 PVnn.Health (/10)
+                return encode_uint16(h_panel * 10.0, 1.0)
+            elif reg_offset == 6:  # +6 PVnn.Quality
+                if self.metrics.sensor_fault:
+                    return ModbusQuality.BAD.value
+                elif not self.is_sensor_fresh(now):
+                    return ModbusQuality.STALE.value
+                elif self.current_state == DeviceState.WARNING:
+                    return ModbusQuality.UNCERTAIN.value
+                else:
+                    return ModbusQuality.GOOD.value
+            elif reg_offset == 7:  # +7 PVnn.Status
+                if self.metrics.sensor_fault:
+                    return ModbusPanelStatus.FAULT.value
+                elif self.current_state in (DeviceState.RUNNING, DeviceState.SAFE_STANDBY, DeviceState.WARNING, DeviceState.RECONFIGURING):
+                    return ModbusPanelStatus.ACTIVE.value
+                else:
+                    return ModbusPanelStatus.ISOLATED.value
+            else:  # +8..9 Reserved
+                return 0
+
+        # Block 4: SW.Kn Switch / Relay (Start 40400, 3 regs/switch)
+        elif 40400 <= address < 40500:
+            k = ((address - 40400) // 3) + 1  # 1..15
+            reg_offset = (address - 40400) % 3
+
+            if reg_offset == 0:  # +0 SW.Kn.State (0=Open, 1=Closed)
+                if k == 1:
+                    return 1 if self.main_relay == RelayState.CLOSED else 0
+                elif k == 2:
+                    return 1 if self.aux_relay == RelayState.CLOSED else 0
+                else:
+                    return 0
+            elif reg_offset == 1:  # +1 SW.Kn.Cycles
+                return self.relay_cycles.get(k, 0) & 0xFFFF
+            elif reg_offset == 2:  # +2 SW.Kn.Fault
+                if k in (1, 2) and self.metrics.relay_feedback_fault:
+                    return ModbusSwitchFault.CONTACT_FAIL.value
+                return ModbusSwitchFault.OK.value
+
+        # Block 5: OPT (base 40501)
+        elif address == 40501:  # OPT.Trigger
+            return int(self.opt_trigger)
+        elif address == 40502:  # OPT.Selected
+            return int(self.active_topology)
+        elif address == 40503:  # OPT.Gpred (/10, INT16)
+            return encode_int16(self.opt_gpred, 10.0)
+        elif address == 40504:  # OPT.Gmeas (/10, INT16)
+            return encode_int16(self.opt_gmeas, 10.0)
+        elif address == 40505:  # OPT.ValidationResult
+            return int(self.opt_validation_result)
+
+        # Block 6: CMD Command Interface (base 40601)
+        elif address == 40601:  # CMD.RequestedTopology
+            return self.cmd_requested_topology & 0xFFFF
+        elif address == 40602:  # CMD.RequestID
+            return self.cmd_request_id & 0xFFFF
+        elif address == 40603:  # CMD.Status
+            return int(self.cmd_status)
+        elif address == 40604:  # CMD.RejectReason
+            return int(self.cmd_reject_reason)
+
+        return 0
+
+    def read_modbus_registers(self, start_address: int, count: int) -> List[int]:
+        """Reads a contiguous block of 16-bit Modbus holding registers."""
+        return [self.get_modbus_register(start_address + i) for i in range(count)]
+
+    def write_modbus_register(self, address: int, value: int) -> Tuple[bool, str]:
+        """
+        Handles Modbus register writes through local safety authority (Requirement #5).
+        """
+        now = time.time()
+        self.last_modbus_activity_time = now
+
+        if address == 40602:  # CMD.RequestID
+            self.cmd_request_id = value & 0xFFFF
+            return True, f"RequestID set to {self.cmd_request_id}"
+
+        elif address == 40601:  # CMD.RequestedTopology
+            return self.request_modbus_topology(value, self.cmd_request_id)
+
+        else:
+            return False, f"Register {address} is Read-Only or invalid for write"
+
+    def request_modbus_topology(self, topology_id: int, request_id: int = 1) -> Tuple[bool, str]:
+        """
+        Processes a requested topology through local safety authority, topology validation,
+        safety interlocks, and the RECONFIGURING sequence (Requirement #5).
+        """
+        self.cmd_requested_topology = topology_id
+        self.cmd_request_id = request_id
+        self.cmd_status = ModbusCmdStatus.RECEIVED
+        self.cmd_reject_reason = ModbusRejectReason.NONE
+
+        # 1. Validate topology ID is recognized
+        if topology_id not in (0, 1, 2, 3):
+            self.cmd_status = ModbusCmdStatus.REJECTED
+            self.cmd_reject_reason = ModbusRejectReason.INVALID_STATE
+            logger.warning(f"[MODBUS] Rejected: Unknown topology ID {topology_id}")
+            return False, f"Rejected: Unknown topology ID {topology_id}"
+
+        # 2. Check forbidden device states
+        if self.current_state in (DeviceState.FAULT_TRIPPED, DeviceState.SAFE_SHUTDOWN, DeviceState.INITIALIZING):
+            self.cmd_status = ModbusCmdStatus.REJECTED
+            self.cmd_reject_reason = ModbusRejectReason.INVALID_STATE
+            logger.warning(f"[MODBUS] Rejected: Cannot switch topology while in {self.current_state.value} state")
+            return False, f"Rejected: Cannot switch topology while in {self.current_state.value} state"
+
+        # 3. Check pre-execution safety interlocks & topology validation
+        can_close, reason = self.check_pre_close_interlocks()
+        if not can_close:
+            self.cmd_status = ModbusCmdStatus.REJECTED
+            self.cmd_reject_reason = ModbusRejectReason.INTERLOCK
+            logger.warning(f"[MODBUS] Rejected by safety interlock: {reason}")
+            return False, f"Rejected: {reason}"
+
+        # 4. Begin Reconfiguration sequence (Requirement #1)
+        self.cmd_status = ModbusCmdStatus.EXECUTING
+        status, message = self.handle_set_relay("main_relay", "CLOSE")
+
+        if status in ("FAULT", "FAILED"):
+            self.cmd_status = ModbusCmdStatus.REJECTED
+            self.cmd_reject_reason = ModbusRejectReason.INTERLOCK
+            self.opt_validation_result = ModbusOptValidation.FAULT_SAFE
+            return False, f"Topology change failed during VERIFY: {message}"
+
+        # 5. Successfully verified and transitioned to RUNNING
+        self.active_topology = ModbusTopology(topology_id)
+        self.cmd_status = ModbusCmdStatus.ACCEPTED
+        self.cmd_reject_reason = ModbusRejectReason.NONE
+        self.opt_validation_result = ModbusOptValidation.SUCCESS
+        return True, f"Topology {topology_id} successfully applied and verified."
 
     def get_state_payload(self, is_online: bool = True) -> Dict[str, Any]:
         """Generates the documented state JSON payload (docs/mqtt_contract.md Section 3.2)."""
@@ -851,6 +1243,18 @@ class DeviceSimulator:
         self.processed_command_ids: OrderedDict[str, float] = OrderedDict()
         self._last_ack: Optional[Dict[str, Any]] = None
         self.published_acks: List[Dict[str, Any]] = []
+
+    def read_modbus_register(self, address: int) -> int:
+        """Reads a 16-bit Modbus holding register (Requirement #5)."""
+        return self.fsm.get_modbus_register(address)
+
+    def read_modbus_registers(self, start_address: int, count: int) -> List[int]:
+        """Reads a contiguous block of 16-bit Modbus holding registers (Requirement #5)."""
+        return self.fsm.read_modbus_registers(start_address, count)
+
+    def write_modbus_register(self, address: int, value: int) -> Tuple[bool, str]:
+        """Writes a Modbus register through the local safety authority (Requirement #5)."""
+        return self.fsm.write_modbus_register(address, value)
 
     def record_processed_command(self, command_id: str) -> None:
         """Stores commandId in a bounded LRU cache to prevent replay attacks."""
