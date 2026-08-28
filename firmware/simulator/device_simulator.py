@@ -17,6 +17,7 @@ Implements:
 import argparse
 import json
 import logging
+import math
 import os
 import signal
 import ssl
@@ -390,11 +391,32 @@ class DeviceStateMachine:
         date_str = time.strftime("%Y%m%d")
         return f"ALM-{date_str}-{self._alarm_counter:03d}"
 
+    def is_sensor_valid(self) -> Tuple[bool, str]:
+        """
+        Validates simulated sensor metrics: numeric types, non-NaN, non-Inf, and physical bounds (Requirement #7).
+        """
+        for metric_name, val, min_v, max_v in [
+            ("voltage_v", self.metrics.voltage_v, 0.0, 120.0),
+            ("current_a", self.metrics.current_a, -50.0, 50.0),
+            ("temperature_c", self.metrics.temperature_c, -40.0, 150.0),
+            ("irradiance_wm2", self.metrics.irradiance_wm2, 0.0, 2000.0),
+        ]:
+            if val is None or not isinstance(val, (int, float)) or isinstance(val, bool):
+                return False, f"Sensor metric '{metric_name}' is non-numeric, boolean, or missing"
+            if math.isnan(val) or math.isinf(val):
+                return False, f"Sensor metric '{metric_name}' is non-finite (NaN or Inf)"
+            if val < min_v or val > max_v:
+                return False, f"Sensor metric '{metric_name}' value ({val}) is outside physical sensor bounds [{min_v}, {max_v}]"
+        return True, "All sensor metrics are valid and within physical bounds"
+
     def is_sensor_fresh(self, now: Optional[float] = None) -> bool:
-        """Evaluates whether sensor measurements are fresh and healthy."""
+        """Evaluates whether sensor measurements are fresh, healthy, and physically valid (Requirement #7)."""
         if now is None:
             now = time.time()
         if not self.sensor_healthy or self.metrics.sensor_fault:
+            return False
+        is_valid, _ = self.is_sensor_valid()
+        if not is_valid:
             return False
         if (now - self.last_sensor_activity_time) > self.config.sensor_stale_timeout:
             return False
@@ -432,6 +454,11 @@ class DeviceStateMachine:
 
     def update_metrics(self) -> None:
         """Calculates derived metrics (P = V * I) and basic energy accumulation."""
+        is_valid, _ = self.is_sensor_valid()
+        if not is_valid:
+            self.metrics.power_w = 0.0
+            return
+
         if self.main_relay == RelayState.CLOSED:
             # If closed and current was 0, establish nominal load current if not overridden
             if self.metrics.current_a == 0.0 and not self.metrics.sensor_fault and self.sensor_healthy:
@@ -526,31 +553,56 @@ class DeviceStateMachine:
         alarm_event = None
 
         # =====================================================================
-        # Requirement #2: Communication & Sensor Fail-Safe Protection
+        # Requirement #2 & #7: Communication & Sensor Fail-Safe Protection
         # =====================================================================
-        # A. Sensor Stale / Unavailable / Fault Fail-Safe
-        if not self.is_sensor_fresh(now):
+        # A. Sensor Stale / Unavailable / Fault / Invalid Fail-Safe
+        is_valid_sensor, valid_sensor_msg = self.is_sensor_valid()
+        if not self.is_sensor_fresh(now) or not is_valid_sensor:
             if (now - self._last_sensor_log_time) > 2.0:
-                logger.warning("[FAILSAFE] Sensor data stale/fault. Safety action: Forcing relays OPEN, entering FAULT_TRIPPED.")
+                logger.warning(f"[FAILSAFE] Sensor data stale/fault/invalid ({valid_sensor_msg}). Safety action: Forcing relays OPEN.")
                 self._last_sensor_log_time = now
             if self.current_state in (DeviceState.RUNNING, DeviceState.WARNING, DeviceState.RECONFIGURING):
+                if self.main_relay == RelayState.CLOSED:
+                    self.relay_cycles[1] = self.relay_cycles.get(1, 0) + 1
+                if self.aux_relay == RelayState.CLOSED:
+                    self.relay_cycles[2] = self.relay_cycles.get(2, 0) + 1
                 self.main_relay = RelayState.OPEN
                 self.aux_relay = RelayState.OPEN
-                self.trip_status = TripStatus.TRIPPED
-                self.transition_to(DeviceState.FAULT_TRIPPED, "FAILSAFE: Sensor data stale or faulty")
-                return {
-                    "deviceId": self.config.device_id,
-                    "alarmId": self.generate_alarm_id(),
-                    "timestamp": int(now),
-                    "severity": AlarmSeverity.CRITICAL.value,
-                    "alarm_type": "SENSOR_STALE_OR_FAULT",
-                    "description": "Critical sensor data is stale or communication failed",
-                    "source": "FAILSAFE_PROTECTION",
-                    "trigger_value": 0.0,
-                    "threshold_value": 0.0,
-                    "action_taken": "RELAY_FORCE_OPENED",
-                    "resulting_state": DeviceState.FAULT_TRIPPED.value,
-                }
+
+                # If sensor is directly faulty or non-finite/invalid, enter SAFE_SHUTDOWN
+                if self.metrics.sensor_fault or not self.sensor_healthy or not is_valid_sensor:
+                    self.trip_status = TripStatus.TRIPPED
+                    self.transition_to(DeviceState.SAFE_SHUTDOWN, f"FAILSAFE: Critical sensor failure ({valid_sensor_msg})")
+                    return {
+                        "deviceId": self.config.device_id,
+                        "alarmId": self.generate_alarm_id(),
+                        "timestamp": int(now),
+                        "severity": AlarmSeverity.CRITICAL.value,
+                        "alarm_type": "SENSOR_FAULT_TRIP",
+                        "description": f"Critical sensor measurement fault: {valid_sensor_msg}",
+                        "source": "FAILSAFE_PROTECTION",
+                        "trigger_value": 0.0,
+                        "threshold_value": 0.0,
+                        "action_taken": "RELAY_FORCE_OPENED",
+                        "resulting_state": DeviceState.SAFE_SHUTDOWN.value,
+                    }
+                else:
+                    # Staleness timeout
+                    self.trip_status = TripStatus.TRIPPED
+                    self.transition_to(DeviceState.FAULT_TRIPPED, "FAILSAFE: Sensor data stale or communication failed")
+                    return {
+                        "deviceId": self.config.device_id,
+                        "alarmId": self.generate_alarm_id(),
+                        "timestamp": int(now),
+                        "severity": AlarmSeverity.CRITICAL.value,
+                        "alarm_type": "SENSOR_STALE_OR_FAULT",
+                        "description": "Critical sensor data is stale or communication failed",
+                        "source": "FAILSAFE_PROTECTION",
+                        "trigger_value": 0.0,
+                        "threshold_value": 0.0,
+                        "action_taken": "RELAY_FORCE_OPENED",
+                        "resulting_state": DeviceState.FAULT_TRIPPED.value,
+                    }
 
         # B. Modbus Communication Loss Fail-Safe
         if not self.is_modbus_alive(now):
@@ -770,13 +822,18 @@ class DeviceStateMachine:
 
     def check_pre_close_interlocks(self) -> Tuple[bool, str]:
         """
-        Evaluates pre-execution safety interlocks before contact actuation begins (Section 5.1 & Req #2).
+        Evaluates pre-execution safety interlocks before contact actuation begins (Section 5.1 & Req #2 & #7).
         Returns (is_allowed, reason).
         """
         now = time.time()
-        # Interlock 0: Communication & Sensor freshness checks (Req #2)
+        # Interlock 0: Sensor Validity & Freshness (Req #2 & Req #7)
+        is_sensor_valid, sensor_valid_err = self.is_sensor_valid()
+        if not is_sensor_valid:
+            return False, f"Interlock Active: Invalid sensor data ({sensor_valid_err}); cannot close relay"
         if not self.is_sensor_fresh(now):
-            return False, "Interlock Active: Sensor data is stale or invalid; cannot close relay"
+            return False, "Interlock Active: Sensor data is stale, invalid, or unavailable; cannot close relay"
+        if self.metrics.sensor_fault or not self.sensor_healthy:
+            return False, "Interlock Active: Sensor fault present; cannot close relay"
         if not self.is_modbus_alive(now):
             return False, "Interlock Active: Modbus communication is offline; cannot close relay"
         if not self.is_backend_alive(now):
@@ -800,8 +857,10 @@ class DeviceStateMachine:
             return False, f"Interlock Active: Voltage ({self.metrics.voltage_v}V) is below safe closing limit ({UV_WARN_V}V)"
         if self.metrics.temperature_c > OT_WARN_C:
             return False, f"Interlock Active: Temperature ({self.metrics.temperature_c}°C) exceeds safe closing limit ({OT_WARN_C}°C)"
-        if self.metrics.sensor_fault or not self.sensor_healthy:
-            return False, "Interlock Active: Sensor fault present; cannot close relay"
+        if self.metrics.current_a > OC_WARN_A:
+            return False, f"Interlock Active: Current ({self.metrics.current_a}A) exceeds safe limit ({OC_WARN_A}A)"
+        if self.metrics.current_a < RC_WARN_A:
+            return False, f"Interlock Active: Reverse current ({self.metrics.current_a}A) detected"
 
         return True, "All pre-close safety interlocks passed."
 
@@ -855,7 +914,10 @@ class DeviceStateMachine:
             # Step 5: VERIFY - Check relay feedback, sensor health, and topology validity
             logger.info("[RECONFIG] Phase 4/4 (VERIFY): Validating contact feedback, sensor health, and topology...")
             now = time.time()
-            if not self.is_sensor_fresh(now):
+            is_valid_sensor, valid_sensor_msg = self.is_sensor_valid()
+            if not is_valid_sensor:
+                verify_err = f"Invalid sensor measurement during verification: {valid_sensor_msg}"
+            elif not self.is_sensor_fresh(now):
                 verify_err = "Sensor data became stale or unavailable during contact verification"
             elif not self.is_modbus_alive(now):
                 verify_err = "Modbus communication loss during contact verification"
@@ -912,11 +974,15 @@ class DeviceStateMachine:
 
     def handle_reset_fault(self) -> Tuple[str, str]:
         """
-        Fault reset handling per documented policy (docs/device_protocol.md Section 5.2):
+        Fault reset handling per documented policy (docs/device_protocol.md Section 5.2 & Req #7):
         - Only transitions FAULT_TRIPPED -> SAFE_STANDBY if operating metrics are safe for 3s.
         """
         now = time.time()
         if self.current_state == DeviceState.FAULT_TRIPPED:
+            is_valid, valid_msg = self.is_sensor_valid()
+            if not is_valid or not self.is_sensor_fresh(now):
+                return "REJECTED", f"Cannot reset fault: Sensor data is invalid or stale ({valid_msg})."
+
             # Verify measurements are within safe window
             if (
                 self.metrics.voltage_v > OV_WARN_V
@@ -937,7 +1003,7 @@ class DeviceStateMachine:
             return "VERIFIED", "Fault reset acknowledged. System transitioned to SAFE_STANDBY."
 
         elif self.current_state == DeviceState.SAFE_SHUTDOWN:
-            return "REJECTED", "Cannot reset fault from SAFE_SHUTDOWN (requires system restart/clearing E-Stop)."
+            return "REJECTED", "Cannot reset fault from SAFE_SHUTDOWN (requires system restart/clearing E-Stop or reboot)."
         else:
             return "VERIFIED", f"No active fault present; device remains in {self.current_state.value}."
 
