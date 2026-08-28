@@ -117,6 +117,24 @@ const uint8_t RELAY_PINS[NUM_RELAYS] = {
 #define MQTT_BUFFER_SIZE           1024 // Buffer for multi-panel JSON payloads
 
 // =============================================================================
+// Modbus Protocol Configuration (Requirement #5 & #8)
+// =============================================================================
+#define MODBUS_SLAVE_ID 1
+#define MODBUS_COMM_TIMEOUT_MS 5000
+
+// Modbus TCP Configuration
+#ifndef MODBUS_TCP_PORT
+#define MODBUS_TCP_PORT 502
+#endif
+#define MODBUS_TCP_MAX_CLIENTS 4
+
+// Modbus RTU (RS-485) Hardware Configuration
+#define MODBUS_RTU_BAUD_RATE 115200
+#define MODBUS_RTU_RX_PIN 16
+#define MODBUS_RTU_TX_PIN 17
+#define MODBUS_RTU_DERE_PIN 4
+
+// =============================================================================
 // Serial Communication
 // =============================================================================
 #define SERIAL_BAUD_RATE 115200
