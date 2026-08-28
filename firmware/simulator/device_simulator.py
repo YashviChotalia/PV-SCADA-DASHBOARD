@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import signal
+import ssl
 import sys
 import time
 from collections import OrderedDict
@@ -283,6 +284,11 @@ class SimulatorConfig:
         default_ttl_ms: int = DEFAULT_COMMAND_TTL_MS,
         max_ttl_ms: int = MAX_COMMAND_TTL_MS,
         max_command_history: int = MAX_COMMAND_HISTORY_SIZE,
+        mqtt_tls_enabled: bool = False,
+        mqtt_ca_cert: Optional[str] = None,
+        mqtt_client_cert: Optional[str] = None,
+        mqtt_client_key: Optional[str] = None,
+        mqtt_tls_insecure: bool = False,
     ):
         self.device_id = device_id
         self.broker_host = broker_host
@@ -302,6 +308,11 @@ class SimulatorConfig:
         self.default_ttl_ms = default_ttl_ms
         self.max_ttl_ms = max_ttl_ms
         self.max_command_history = max_command_history
+        self.mqtt_tls_enabled = mqtt_tls_enabled
+        self.mqtt_ca_cert = mqtt_ca_cert
+        self.mqtt_client_cert = mqtt_client_cert
+        self.mqtt_client_key = mqtt_client_key
+        self.mqtt_tls_insecure = mqtt_tls_insecure
 
         # MQTT Topic Architecture matching docs/mqtt_contract.md
         self.topic_prefix = f"PV/device/{self.device_id}"
@@ -1335,7 +1346,7 @@ class DeviceSimulator:
         return self.published_acks[start_ack_count:]
 
     def _setup_client(self) -> None:
-        """Initializes the Paho MQTT client with LWT and callbacks."""
+        """Initializes the Paho MQTT client with LWT, authentication, TLS, and callbacks."""
         client_id = f"{self.config.device_id}_SIM_{int(time.time())}"
 
         try:
@@ -1343,8 +1354,51 @@ class DeviceSimulator:
         except AttributeError:
             self.client = mqtt.Client(client_id=client_id)
 
+        # 1. Authentication (Username / Password)
         if self.config.username:
             self.client.username_pw_set(self.config.username, self.config.password)
+            logger.info(f"[MQTT] Configured authentication for user: '{self.config.username}' (password redacted)")
+
+        # 2. TLS / Mutual TLS Configuration (Requirement #6)
+        if self.config.mqtt_tls_enabled:
+            # Validate mTLS certificate/key pairing
+            if (self.config.mqtt_client_cert and not self.config.mqtt_client_key) or (self.config.mqtt_client_key and not self.config.mqtt_client_cert):
+                err_msg = "Invalid mTLS configuration: Both client_cert and client_key must be provided together."
+                logger.error(f"[MQTT] {err_msg}")
+                raise ValueError(err_msg)
+
+            # Validate CA cert file existence if specified
+            if self.config.mqtt_ca_cert and not os.path.exists(self.config.mqtt_ca_cert):
+                err_msg = f"CA certificate file not found: {self.config.mqtt_ca_cert}"
+                logger.error(f"[MQTT] {err_msg}")
+                raise FileNotFoundError(err_msg)
+
+            # Validate client cert file existence if specified
+            if self.config.mqtt_client_cert and not os.path.exists(self.config.mqtt_client_cert):
+                err_msg = f"Client certificate file not found: {self.config.mqtt_client_cert}"
+                logger.error(f"[MQTT] {err_msg}")
+                raise FileNotFoundError(err_msg)
+
+            # Validate client key file existence if specified
+            if self.config.mqtt_client_key and not os.path.exists(self.config.mqtt_client_key):
+                err_msg = f"Client private key file not found: {self.config.mqtt_client_key}"
+                logger.error(f"[MQTT] {err_msg}")
+                raise FileNotFoundError(err_msg)
+
+            cert_reqs = ssl.CERT_NONE if self.config.mqtt_tls_insecure else ssl.CERT_REQUIRED
+            self.client.tls_set(
+                ca_certs=self.config.mqtt_ca_cert,
+                certfile=self.config.mqtt_client_cert,
+                keyfile=self.config.mqtt_client_key,
+                cert_reqs=cert_reqs,
+                tls_version=ssl.PROTOCOL_TLS_CLIENT,
+            )
+
+            if self.config.mqtt_tls_insecure:
+                self.client.tls_insecure_set(True)
+                logger.warning("[MQTT] Insecure TLS mode active: Certificate validation and hostname verification disabled!")
+            else:
+                logger.info("[MQTT] TLS enabled with strict certificate verification.")
 
         # Last Will and Testament (LWT) per docs/mqtt_contract.md Section 3.2
         lwt_payload = json.dumps(self.fsm.get_state_payload(is_online=False))
@@ -1363,7 +1417,7 @@ class DeviceSimulator:
         rc_code = rc if isinstance(rc, int) else getattr(rc, "value", rc)
         if rc_code == 0:
             self.is_connected = True
-            logger.info(f"[MQTT] Connected to EMQX Broker ({self.config.broker_host}:{self.config.broker_port})")
+            logger.info(f"[MQTT] Connected to Broker ({self.config.broker_host}:{self.config.broker_port}) [TLS={self.config.mqtt_tls_enabled}]")
 
             # Subscribe to command topic with QoS 1
             self.client.subscribe(self.config.topic_command, qos=1)
@@ -1372,11 +1426,20 @@ class DeviceSimulator:
             # Publish initial device state (Retained, QoS 1)
             self.publish_state()
         else:
-            logger.error(f"[MQTT] Connection failed with return code: {rc_code}")
+            self.is_connected = False
+            err_reasons = {
+                1: "Incorrect protocol version",
+                2: "Invalid client identifier",
+                3: "Server unavailable",
+                4: "Bad username or password (Authentication Failed)",
+                5: "Not authorized to connect",
+            }
+            reason_msg = err_reasons.get(rc_code, f"Error code {rc_code}")
+            logger.error(f"[MQTT] Connection failed with return code {rc_code}: {reason_msg}")
 
     def _on_disconnect(self, client: Any, userdata: Any, *args: Any) -> None:
         self.is_connected = False
-        logger.warning("[MQTT] Disconnected from EMQX broker.")
+        logger.warning("[MQTT] Disconnected from MQTT broker.")
 
     def _on_message(self, client: Any, userdata: Any, msg: Any) -> None:
         start_time_ms = int(time.time() * 1000)
@@ -1687,7 +1750,9 @@ class DeviceSimulator:
         logger.info("   PV SCADA - DEVICE SIMULATOR (PHASE 2 ENGINE)   ")
         logger.info("==================================================")
         logger.info(f"Device ID       : {self.config.device_id}")
-        logger.info(f"EMQX Broker     : {self.config.broker_host}:{self.config.broker_port}")
+        logger.info(f"Broker Host     : {self.config.broker_host}:{self.config.broker_port} [TLS={self.config.mqtt_tls_enabled}]")
+        if self.config.username:
+            logger.info(f"MQTT User       : {self.config.username}")
         logger.info(f"State Topic     : {self.config.topic_state} (Retained)")
         logger.info(f"Telemetry Topic : {self.config.topic_telemetry}")
         logger.info(f"Alarm Topic     : {self.config.topic_alarm}")
@@ -1699,7 +1764,7 @@ class DeviceSimulator:
         self.fsm.initialize_system()
 
         self.running = True
-        logger.info(f"[NETWORK] Connecting to broker {self.config.broker_host}:{self.config.broker_port}...")
+        logger.info(f"[NETWORK] Connecting to broker {self.config.broker_host}:{self.config.broker_port} (TLS={self.config.mqtt_tls_enabled})...")
         self.client.connect_async(self.config.broker_host, self.config.broker_port, self.config.keepalive)
         self.client.loop_start()
 
@@ -1761,6 +1826,11 @@ def main():
     parser.add_argument("--port", type=int, default=int(os.getenv("MQTT_BROKER_PORT", "1883")), help="EMQX Broker port")
     parser.add_argument("--user", type=str, default=os.getenv("MQTT_CLIENT_USER", ""), help="MQTT username (optional)")
     parser.add_argument("--password", type=str, default=os.getenv("MQTT_CLIENT_PASS", ""), help="MQTT password (optional)")
+    parser.add_argument("--tls", action="store_true", default=bool(os.getenv("MQTT_TLS_ENABLED", "")), help="Enable TLS/SSL encryption for MQTT connection")
+    parser.add_argument("--ca-cert", type=str, default=os.getenv("MQTT_CA_CERT", None), help="Path to CA certificate file (PEM format)")
+    parser.add_argument("--client-cert", type=str, default=os.getenv("MQTT_CLIENT_CERT", None), help="Path to client certificate file for mTLS")
+    parser.add_argument("--client-key", type=str, default=os.getenv("MQTT_CLIENT_KEY", None), help="Path to client private key file for mTLS")
+    parser.add_argument("--tls-insecure", action="store_true", default=bool(os.getenv("MQTT_TLS_INSECURE", "")), help="Disable TLS certificate verification (insecure, testing only)")
     parser.add_argument("--heartbeat", type=int, default=30, help="Heartbeat interval in seconds")
     parser.add_argument("--telemetry-rate", type=float, default=1.0, help="Telemetry publishing interval in seconds")
     parser.add_argument("--inject-fault", type=str, default="", help="Initial fault to inject (OVER_VOLTAGE, UNDER_VOLTAGE, OVER_CURRENT, REVERSE_CURRENT, OVER_TEMPERATURE, SENSOR_FAULT)")
@@ -1775,6 +1845,11 @@ def main():
         password=args.password,
         heartbeat_interval=args.heartbeat,
         telemetry_interval=args.telemetry_rate,
+        mqtt_tls_enabled=args.tls,
+        mqtt_ca_cert=args.ca_cert,
+        mqtt_client_cert=args.client_cert,
+        mqtt_client_key=args.client_key,
+        mqtt_tls_insecure=args.tls_insecure,
     )
 
     simulator = DeviceSimulator(config)
