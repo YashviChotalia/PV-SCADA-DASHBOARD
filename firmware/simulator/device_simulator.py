@@ -21,6 +21,7 @@ import os
 import signal
 import sys
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, Optional, Tuple
@@ -113,6 +114,14 @@ MODBUS_COMM_TIMEOUT_SEC = 5.0      # Max silence before Modbus communication is 
 BACKEND_COMM_TIMEOUT_SEC = 15.0    # Max silence before Backend/Gateway is declared disconnected
 SENSOR_STALE_TIMEOUT_SEC = 3.0     # Max age of sensor data before considered stale
 
+# =============================================================================
+# Command Freshness & Deduplication Constants (Requirement #3)
+# =============================================================================
+MAX_CLOCK_SKEW_MS = 5000           # Max allowed future/past clock skew in milliseconds (5.0s)
+DEFAULT_COMMAND_TTL_MS = 5000      # Default TTL if needed (5.0s)
+MAX_COMMAND_TTL_MS = 60000         # Maximum allowable command TTL in milliseconds (60.0s)
+MAX_COMMAND_HISTORY_SIZE = 1000    # Bounded cache capacity for processed command IDs
+
 
 # =============================================================================
 # Metrics Data Class
@@ -151,6 +160,10 @@ class SimulatorConfig:
         modbus_timeout: float = MODBUS_COMM_TIMEOUT_SEC,
         backend_timeout: float = BACKEND_COMM_TIMEOUT_SEC,
         sensor_stale_timeout: float = SENSOR_STALE_TIMEOUT_SEC,
+        max_clock_skew_ms: int = MAX_CLOCK_SKEW_MS,
+        default_ttl_ms: int = DEFAULT_COMMAND_TTL_MS,
+        max_ttl_ms: int = MAX_COMMAND_TTL_MS,
+        max_command_history: int = MAX_COMMAND_HISTORY_SIZE,
     ):
         self.device_id = device_id
         self.broker_host = broker_host
@@ -166,6 +179,10 @@ class SimulatorConfig:
         self.modbus_timeout = modbus_timeout
         self.backend_timeout = backend_timeout
         self.sensor_stale_timeout = sensor_stale_timeout
+        self.max_clock_skew_ms = max_clock_skew_ms
+        self.default_ttl_ms = default_ttl_ms
+        self.max_ttl_ms = max_ttl_ms
+        self.max_command_history = max_command_history
 
         # MQTT Topic Architecture matching docs/mqtt_contract.md
         self.topic_prefix = f"PV/device/{self.device_id}"
@@ -819,6 +836,87 @@ class DeviceSimulator:
         self.last_heartbeat_time = 0.0
         self.last_telemetry_time = 0.0
 
+        # Bounded Command History for Deduplication (Requirement #3)
+        self.processed_command_ids: OrderedDict[str, float] = OrderedDict()
+        self._last_ack: Optional[Dict[str, Any]] = None
+
+    def record_processed_command(self, command_id: str) -> None:
+        """Stores commandId in a bounded LRU cache to prevent replay attacks."""
+        if command_id in self.processed_command_ids:
+            self.processed_command_ids.move_to_end(command_id)
+        self.processed_command_ids[command_id] = time.time()
+
+        # Evict oldest entries if history capacity exceeded
+        while len(self.processed_command_ids) > self.config.max_command_history:
+            self.processed_command_ids.popitem(last=False)
+
+    def validate_command_freshness(self, data: Dict[str, Any], start_time_ms: int) -> Tuple[bool, str, str, str]:
+        """
+        Validates command freshness, clock skew, TTL expiration, and duplicate/replay protection (Requirement #3).
+        Returns (is_valid, status, message, command_id).
+        """
+        now_ms = int(time.time() * 1000)
+
+        # 1. Validate commandId exists and is non-empty
+        if "commandId" not in data or data["commandId"] is None:
+            return False, "INVALID_PARAMS", "Missing commandId", "UNKNOWN"
+        command_id = str(data["commandId"]).strip()
+        if not command_id:
+            return False, "INVALID_PARAMS", "Missing or empty commandId", "UNKNOWN"
+
+        # 2. Validate timestamp exists and is numeric
+        if "timestamp" not in data or data["timestamp"] is None:
+            return False, "INVALID_PARAMS", "Missing timestamp", command_id
+        ts_val = data["timestamp"]
+        if not isinstance(ts_val, (int, float)) or isinstance(ts_val, bool):
+            return False, "INVALID_PARAMS", "Invalid timestamp format (must be numeric milliseconds)", command_id
+        cmd_ts_ms = int(ts_val)
+
+        # 3. Validate TTL exists and is numeric
+        if "ttl" not in data or data["ttl"] is None:
+            return False, "INVALID_PARAMS", "Missing TTL", command_id
+        ttl_val = data["ttl"]
+        if not isinstance(ttl_val, (int, float)) or isinstance(ttl_val, bool) or ttl_val <= 0:
+            return False, "INVALID_PARAMS", "Invalid TTL format (must be positive numeric milliseconds)", command_id
+        cmd_ttl_ms = int(ttl_val)
+
+        # 4. Validate TTL upper bound limit
+        if cmd_ttl_ms > self.config.max_ttl_ms:
+            return False, "REJECTED", f"Command TTL ({cmd_ttl_ms}ms) exceeds maximum allowable TTL ({self.config.max_ttl_ms}ms)", command_id
+
+        # 5. Validate timestamp not too far in future (clock skew)
+        if cmd_ts_ms > (now_ms + self.config.max_clock_skew_ms):
+            skew_ms = cmd_ts_ms - now_ms
+            return False, "REJECTED", f"Timestamp outside allowed window (clock skew: +{skew_ms}ms in future)", command_id
+
+        # 6. Validate timestamp not too old in the past (outside allowed window)
+        if (now_ms - cmd_ts_ms) > (cmd_ttl_ms + self.config.max_clock_skew_ms):
+            age_ms = now_ms - cmd_ts_ms
+            return False, "REJECTED", f"Timestamp outside allowed window (command age: {age_ms}ms is too old)", command_id
+
+        # 7. Validate TTL expiration
+        if (now_ms - cmd_ts_ms) > cmd_ttl_ms:
+            age_ms = now_ms - cmd_ts_ms
+            return False, "REJECTED", f"Command expired (age {age_ms}ms exceeds TTL {cmd_ttl_ms}ms)", command_id
+
+        # 8. Validate duplicate / replayed commandId
+        if command_id in self.processed_command_ids:
+            return False, "REJECTED", f"Duplicate or replayed commandId: '{command_id}' has already been processed", command_id
+
+        return True, "SUCCESS", "Command freshness validated", command_id
+
+    def process_command(self, payload: Any) -> Dict[str, Any]:
+        """Direct execution interface for commands (used by MQTT receiver and automated tests)."""
+        start_time_ms = int(time.time() * 1000)
+        if isinstance(payload, dict):
+            payload_str = json.dumps(payload)
+        else:
+            payload_str = str(payload)
+
+        self._last_ack = None
+        self._process_command(payload_str, start_time_ms)
+        return self._last_ack or {}
+
     def _setup_client(self) -> None:
         """Initializes the Paho MQTT client with LWT and callbacks."""
         client_id = f"{self.config.device_id}_SIM_{int(time.time())}"
@@ -874,7 +972,7 @@ class DeviceSimulator:
             self._process_command(payload_str, start_time_ms)
 
     def _process_command(self, payload_str: str, start_time_ms: int) -> None:
-        """Parses, validates, and routes commands to the state machine."""
+        """Parses, validates freshness/replay, and routes commands to the local safety state machine."""
         now = time.time()
         self.fsm.last_mqtt_activity_time = now
 
@@ -885,19 +983,33 @@ class DeviceSimulator:
             self.send_ack("UNKNOWN", "UNKNOWN", "INVALID_PARAMS", f"Malformed JSON: {err}", int(time.time() * 1000) - start_time_ms)
             return
 
-        command_id = data.get("commandId")
-        if not command_id or not isinstance(command_id, str):
-            logger.error("[COMMAND] Missing or invalid commandId")
-            self.send_ack("UNKNOWN", "UNKNOWN", "INVALID_PARAMS", "Missing or empty commandId", int(time.time() * 1000) - start_time_ms)
+        if not isinstance(data, dict):
+            logger.error("[COMMAND] Payload must be a JSON object")
+            self.send_ack("UNKNOWN", "UNKNOWN", "INVALID_PARAMS", "Payload must be a JSON object", int(time.time() * 1000) - start_time_ms)
             return
 
-        action = data.get("type") or data.get("action")
-        if not action or not isinstance(action, str):
+        action = data.get("type") or data.get("action") or "UNKNOWN"
+        action_str = str(action).upper()
+
+        # =====================================================================
+        # Requirement #3: Command Freshness, TTL, Clock Skew & Replay Validation
+        # =====================================================================
+        is_fresh, fresh_status, fresh_msg, command_id = self.validate_command_freshness(data, start_time_ms)
+        if not is_fresh:
+            logger.warning(f"[COMMAND_REJECTED] commandId={command_id}, action={action_str}: {fresh_msg}")
+            self.send_ack(command_id, action_str, fresh_status, fresh_msg, int(time.time() * 1000) - start_time_ms)
+            return
+
+        # Record valid commandId in deduplication cache
+        self.record_processed_command(command_id)
+
+        # Validate action/type field
+        if not action or action == "UNKNOWN":
             logger.error(f"[COMMAND] Missing action/type in command {command_id}")
             self.send_ack(command_id, "UNKNOWN", "INVALID_PARAMS", "Missing command action/type field", int(time.time() * 1000) - start_time_ms)
             return
 
-        action_upper = action.upper()
+        action_upper = action_str
         params = data.get("params", {})
         if not isinstance(params, dict):
             params = {}
@@ -1070,9 +1182,6 @@ class DeviceSimulator:
 
     def send_ack(self, command_id: str, action: str, status: str, message: str, execution_time_ms: int) -> bool:
         """Publishes ACK to PV/device/{deviceId}/ack (QoS 1, Non-retained)."""
-        if not self.client or not self.is_connected:
-            return False
-
         ack_payload = {
             "commandId": command_id,
             "deviceId": self.config.device_id,
@@ -1083,6 +1192,10 @@ class DeviceSimulator:
             "execution_time_ms": execution_time_ms,
             "current_state": self.fsm.current_state.value,
         }
+        self._last_ack = ack_payload
+
+        if not self.client or not self.is_connected:
+            return False
 
         payload_json = json.dumps(ack_payload)
         result = self.client.publish(self.config.topic_ack, payload_json, qos=1, retain=False)
