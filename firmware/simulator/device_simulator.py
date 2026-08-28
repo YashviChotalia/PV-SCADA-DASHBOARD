@@ -105,6 +105,14 @@ SENSOR_FAULT_PERSISTENCE_SEC = 0.100
 # Safe recovery window required before RESET_FAULT is allowed (Section 5.2)
 FAULT_RESET_STABILIZATION_SEC = 3.0
 
+# =============================================================================
+# Communication & Sensor Timeout Constants (docs/device_protocol.md & Req #2)
+# =============================================================================
+MQTT_COMM_TIMEOUT_SEC = 10.0       # Max silence before MQTT communication is declared lost
+MODBUS_COMM_TIMEOUT_SEC = 5.0      # Max silence before Modbus communication is declared lost
+BACKEND_COMM_TIMEOUT_SEC = 15.0    # Max silence before Backend/Gateway is declared disconnected
+SENSOR_STALE_TIMEOUT_SEC = 3.0     # Max age of sensor data before considered stale
+
 
 # =============================================================================
 # Metrics Data Class
@@ -139,6 +147,10 @@ class SimulatorConfig:
         telemetry_interval: float = 1.0,
         firmware_version: str = "1.0.0-sim",
         ip_address: str = "127.0.0.1",
+        mqtt_timeout: float = MQTT_COMM_TIMEOUT_SEC,
+        modbus_timeout: float = MODBUS_COMM_TIMEOUT_SEC,
+        backend_timeout: float = BACKEND_COMM_TIMEOUT_SEC,
+        sensor_stale_timeout: float = SENSOR_STALE_TIMEOUT_SEC,
     ):
         self.device_id = device_id
         self.broker_host = broker_host
@@ -150,6 +162,10 @@ class SimulatorConfig:
         self.telemetry_interval = telemetry_interval
         self.firmware_version = firmware_version
         self.ip_address = ip_address
+        self.mqtt_timeout = mqtt_timeout
+        self.modbus_timeout = modbus_timeout
+        self.backend_timeout = backend_timeout
+        self.sensor_stale_timeout = sensor_stale_timeout
 
         # MQTT Topic Architecture matching docs/mqtt_contract.md
         self.topic_prefix = f"PV/device/{self.device_id}"
@@ -180,6 +196,22 @@ class DeviceStateMachine:
         self.last_state_change_time = time.time()
         self.last_safe_metrics_time = time.time()
 
+        # Communication & Sensor Health Tracking (Requirement #2)
+        self.mqtt_connected = True
+        self.modbus_connected = True
+        self.backend_connected = True
+        self.sensor_healthy = True
+
+        self.last_mqtt_activity_time = time.time()
+        self.last_modbus_activity_time = time.time()
+        self.last_backend_activity_time = time.time()
+        self.last_sensor_activity_time = time.time()
+
+        self._last_mqtt_log_time = 0.0
+        self._last_modbus_log_time = 0.0
+        self._last_backend_log_time = 0.0
+        self._last_sensor_log_time = 0.0
+
         # Simulated Electrical & Environmental Metrics
         self.metrics = SimulatedMetrics()
 
@@ -199,11 +231,51 @@ class DeviceStateMachine:
         date_str = time.strftime("%Y%m%d")
         return f"ALM-{date_str}-{self._alarm_counter:03d}"
 
+    def is_sensor_fresh(self, now: Optional[float] = None) -> bool:
+        """Evaluates whether sensor measurements are fresh and healthy."""
+        if now is None:
+            now = time.time()
+        if not self.sensor_healthy or self.metrics.sensor_fault:
+            return False
+        if (now - self.last_sensor_activity_time) > self.config.sensor_stale_timeout:
+            return False
+        return True
+
+    def is_mqtt_alive(self, now: Optional[float] = None) -> bool:
+        """Evaluates whether supervisory MQTT connection is active."""
+        if now is None:
+            now = time.time()
+        if not self.mqtt_connected:
+            return False
+        if (now - self.last_mqtt_activity_time) > self.config.mqtt_timeout:
+            return False
+        return True
+
+    def is_modbus_alive(self, now: Optional[float] = None) -> bool:
+        """Evaluates whether Modbus communication link is active."""
+        if now is None:
+            now = time.time()
+        if not self.modbus_connected:
+            return False
+        if (now - self.last_modbus_activity_time) > self.config.modbus_timeout:
+            return False
+        return True
+
+    def is_backend_alive(self, now: Optional[float] = None) -> bool:
+        """Evaluates whether backend/gateway communication link is active."""
+        if now is None:
+            now = time.time()
+        if not self.backend_connected:
+            return False
+        if (now - self.last_backend_activity_time) > self.config.backend_timeout:
+            return False
+        return True
+
     def update_metrics(self) -> None:
         """Calculates derived metrics (P = V * I) and basic energy accumulation."""
         if self.main_relay == RelayState.CLOSED:
             # If closed and current was 0, establish nominal load current if not overridden
-            if self.metrics.current_a == 0.0 and not self.metrics.sensor_fault:
+            if self.metrics.current_a == 0.0 and not self.metrics.sensor_fault and self.sensor_healthy:
                 self.metrics.current_a = 8.0
         else:
             # Open circuit: no load current
@@ -215,12 +287,25 @@ class DeviceStateMachine:
 
     def validate_topology(self) -> Tuple[bool, str]:
         """
-        Automated Topology Validation Routine (docs/device_protocol.md Section 4):
-        1. Sensor Continuity & Polarity Check (non-negative open-circuit voltage, current ~0 when OPEN).
-        2. Relay Interlock & Feedback Verification.
-        3. ADC & Sensor Bus Health Check.
+        Automated Topology Validation Routine (docs/device_protocol.md Section 4 & Req #2):
+        1. Sensor Freshness & Health Check (stale/fault sensor invalidates topology).
+        2. Sensor Continuity & Polarity Check (non-negative open-circuit voltage, current ~0 when OPEN).
+        3. Relay Interlock & Feedback Verification.
+        4. ADC & Sensor Bus Health Check.
         """
-        # 1. Polarity check: Voltage must be non-negative
+        now = time.time()
+
+        # 1. Sensor freshness and availability check
+        if not self.is_sensor_fresh(now):
+            self.topology_status = "INVALID"
+            return False, "Sensor data is stale, unavailable, or faulty"
+
+        # Modbus availability check if active configuration relies on it
+        if not self.is_modbus_alive(now):
+            self.topology_status = "INVALID"
+            return False, "Modbus communication is unavailable; safety feedback untrusted"
+
+        # 2. Polarity check: Voltage must be non-negative
         if self.metrics.voltage_v < 0:
             self.topology_status = "INVALID"
             return False, "Reverse polarity detected on DC input bus (voltage < 0V)"
@@ -230,13 +315,13 @@ class DeviceStateMachine:
             self.topology_status = "INVALID"
             return False, f"Unexpected current ({self.metrics.current_a}A) detected while main relay is OPEN"
 
-        # 2. Relay feedback check (mismatch when relay contacts are closed/commanded)
+        # 3. Relay feedback check (mismatch when relay contacts are closed/commanded)
         if self.metrics.relay_feedback_fault and self.main_relay == RelayState.CLOSED:
             self.topology_status = "INVALID"
             return False, "Relay auxiliary contact feedback mismatch (RELAY_FEEDBACK_FAULT)"
 
-        # 3. Sensor health check
-        if self.metrics.sensor_fault:
+        # 4. Sensor health check
+        if self.metrics.sensor_fault or not self.sensor_healthy:
             self.topology_status = "INVALID"
             return False, "Sensor bus / ADC health check failed (out of range or communication loss)"
 
@@ -269,7 +354,7 @@ class DeviceStateMachine:
     def evaluate_protection_engine(self) -> Optional[Dict[str, Any]]:
         """
         Evaluates current measurements against the Relay Trip Table (docs/device_protocol.md Section 3)
-        with persistence timing.
+        and communication/sensor health fail-safe policies (Requirement #2).
         Returns an alarm payload dict if a trip occurs, otherwise None.
         """
         now = time.time()
@@ -280,6 +365,86 @@ class DeviceStateMachine:
             return None
 
         alarm_event = None
+
+        # =====================================================================
+        # Requirement #2: Communication & Sensor Fail-Safe Protection
+        # =====================================================================
+        # A. Sensor Stale / Unavailable / Fault Fail-Safe
+        if not self.is_sensor_fresh(now):
+            if (now - self._last_sensor_log_time) > 2.0:
+                logger.warning("[FAILSAFE] Sensor data stale/fault. Safety action: Forcing relays OPEN, entering FAULT_TRIPPED.")
+                self._last_sensor_log_time = now
+            if self.current_state in (DeviceState.RUNNING, DeviceState.WARNING, DeviceState.RECONFIGURING):
+                self.main_relay = RelayState.OPEN
+                self.aux_relay = RelayState.OPEN
+                self.trip_status = TripStatus.TRIPPED
+                self.transition_to(DeviceState.FAULT_TRIPPED, "FAILSAFE: Sensor data stale or faulty")
+                return {
+                    "deviceId": self.config.device_id,
+                    "alarmId": self.generate_alarm_id(),
+                    "timestamp": int(now),
+                    "severity": AlarmSeverity.CRITICAL.value,
+                    "alarm_type": "SENSOR_STALE_OR_FAULT",
+                    "description": "Critical sensor data is stale or communication failed",
+                    "source": "FAILSAFE_PROTECTION",
+                    "trigger_value": 0.0,
+                    "threshold_value": 0.0,
+                    "action_taken": "RELAY_FORCE_OPENED",
+                    "resulting_state": DeviceState.FAULT_TRIPPED.value,
+                }
+
+        # B. Modbus Communication Loss Fail-Safe
+        if not self.is_modbus_alive(now):
+            if (now - self._last_modbus_log_time) > 2.0:
+                logger.warning("[FAILSAFE] Modbus communication lost. Safety action: Forcing relays OPEN, entering FAULT_TRIPPED.")
+                self._last_modbus_log_time = now
+            if self.current_state in (DeviceState.RUNNING, DeviceState.WARNING, DeviceState.RECONFIGURING):
+                self.main_relay = RelayState.OPEN
+                self.aux_relay = RelayState.OPEN
+                self.trip_status = TripStatus.TRIPPED
+                self.transition_to(DeviceState.FAULT_TRIPPED, "FAILSAFE: Modbus communication lost")
+                return {
+                    "deviceId": self.config.device_id,
+                    "alarmId": self.generate_alarm_id(),
+                    "timestamp": int(now),
+                    "severity": AlarmSeverity.CRITICAL.value,
+                    "alarm_type": "MODBUS_COMM_LOSS_TRIP",
+                    "description": "Modbus communication loss - safety feedback untrusted",
+                    "source": "FAILSAFE_PROTECTION",
+                    "trigger_value": 0.0,
+                    "threshold_value": 0.0,
+                    "action_taken": "RELAY_FORCE_OPENED",
+                    "resulting_state": DeviceState.FAULT_TRIPPED.value,
+                }
+
+        # C. MQTT Supervisory Communication Loss Fail-Safe
+        if not self.is_mqtt_alive(now):
+            if (now - self._last_mqtt_log_time) > 2.0:
+                logger.warning("[FAILSAFE] MQTT communication lost. Safety action: Forcing relays OPEN, entering SAFE_SHUTDOWN.")
+                self._last_mqtt_log_time = now
+            if self.current_state in (DeviceState.RUNNING, DeviceState.WARNING, DeviceState.RECONFIGURING):
+                self.main_relay = RelayState.OPEN
+                self.aux_relay = RelayState.OPEN
+                self.transition_to(DeviceState.SAFE_SHUTDOWN, "FAILSAFE: MQTT supervisory communication lost")
+                return {
+                    "deviceId": self.config.device_id,
+                    "alarmId": self.generate_alarm_id(),
+                    "timestamp": int(now),
+                    "severity": AlarmSeverity.CRITICAL.value,
+                    "alarm_type": "MQTT_COMM_LOSS_SHUTDOWN",
+                    "description": "MQTT supervisory link lost while device in operation",
+                    "source": "FAILSAFE_PROTECTION",
+                    "trigger_value": 0.0,
+                    "threshold_value": 0.0,
+                    "action_taken": "RELAY_FORCE_OPENED",
+                    "resulting_state": DeviceState.SAFE_SHUTDOWN.value,
+                }
+
+        # D. Backend / Pi Gateway Disconnect Fail-Safe (Supervisory link alert)
+        if not self.is_backend_alive(now):
+            if (now - self._last_backend_log_time) > 2.0:
+                logger.warning("[FAILSAFE] Backend connection lost. Supervisory commands disabled, local safety active.")
+                self._last_backend_log_time = now
 
         # 1. Over-Voltage Evaluation (Warning > 52V, Trip > 58V, Persistence 50ms)
         if self.metrics.voltage_v > OV_TRIP_V:
@@ -353,7 +518,7 @@ class DeviceStateMachine:
             self._ot_breach_start = None
 
         # 6. Sensor Fault Evaluation (Persistence 100ms -> SAFE_SHUTDOWN)
-        if not alarm_event and self.metrics.sensor_fault:
+        if not alarm_event and (self.metrics.sensor_fault or not self.sensor_healthy):
             if self._sensor_fault_breach_start is None:
                 self._sensor_fault_breach_start = now
             elif (now - self._sensor_fault_breach_start) >= SENSOR_FAULT_PERSISTENCE_SEC:
@@ -382,6 +547,8 @@ class DeviceStateMachine:
             and RC_WARN_A <= self.metrics.current_a <= OC_WARN_A
             and self.metrics.temperature_c <= OT_WARN_C
             and not self.metrics.sensor_fault
+            and self.sensor_healthy
+            and self.is_sensor_fresh(now)
         ):
             if self._ov_breach_start is None and self._uv_breach_start is None:
                 # Keep safe timestamp alive
@@ -436,7 +603,7 @@ class DeviceStateMachine:
 
     def handle_set_relay(self, relay_id: str, target_state_str: str) -> Tuple[str, str]:
         """
-        Evaluates relay actuation against protection interlocks (docs/device_protocol.md Section 5.1)
+        Evaluates relay actuation against protection interlocks (docs/device_protocol.md Section 5.1 & Req #2)
         and executes the documented closing sequence:
         RECONFIGURING -> BREAK -> DEAD_TIME -> MAKE -> VERIFY -> RUNNING.
         """
@@ -449,6 +616,18 @@ class DeviceStateMachine:
             return "INVALID_PARAMS", f"Invalid target_state '{target_state_str}' (must be OPEN or CLOSE)"
 
         if target_relay == RelayState.CLOSED:
+            now = time.time()
+
+            # Interlock 0: Communication & Sensor freshness checks (Req #2)
+            if not self.is_sensor_fresh(now):
+                return "REJECTED", "Interlock Active: Sensor data is stale or invalid; cannot close relay"
+            if not self.is_modbus_alive(now):
+                return "REJECTED", "Interlock Active: Modbus communication is offline; cannot close relay"
+            if not self.is_backend_alive(now):
+                return "REJECTED", "Interlock Active: Backend connection is offline; cannot execute supervisory close"
+            if not self.is_mqtt_alive(now):
+                return "REJECTED", "Interlock Active: MQTT communication is lost; cannot close relay"
+
             # Interlock 1: Forbidden device states
             if self.current_state in (DeviceState.FAULT_TRIPPED, DeviceState.SAFE_SHUTDOWN, DeviceState.INITIALIZING):
                 return "REJECTED", f"Interlock Active: Cannot close relay while device is in {self.current_state.value} state"
@@ -465,7 +644,7 @@ class DeviceStateMachine:
                 return "REJECTED", f"Interlock Active: Voltage ({self.metrics.voltage_v}V) is below safe closing limit ({UV_WARN_V}V)"
             if self.metrics.temperature_c > OT_WARN_C:
                 return "REJECTED", f"Interlock Active: Temperature ({self.metrics.temperature_c}°C) exceeds safe closing limit ({OT_WARN_C}°C)"
-            if self.metrics.sensor_fault:
+            if self.metrics.sensor_fault or not self.sensor_healthy:
                 return "REJECTED", "Interlock Active: Sensor fault present; cannot close relay"
 
             # =========================================================================
@@ -491,9 +670,14 @@ class DeviceStateMachine:
 
             # Step 5: VERIFY - Check relay feedback, sensor health, and topology validity
             logger.info("[RECONFIG] Phase 4/4 (VERIFY): Validating contact feedback, sensor health, and topology...")
-            if self.metrics.relay_feedback_fault:
+            now = time.time()
+            if not self.is_sensor_fresh(now):
+                verify_err = "Sensor data became stale or unavailable during contact verification"
+            elif not self.is_modbus_alive(now):
+                verify_err = "Modbus communication loss during contact verification"
+            elif self.metrics.relay_feedback_fault:
                 verify_err = "Relay auxiliary contact feedback mismatch"
-            elif self.metrics.sensor_fault:
+            elif self.metrics.sensor_fault or not self.sensor_healthy:
                 verify_err = "Sensor acquisition fault during contact verification"
             else:
                 topo_ok, topo_msg = self.validate_topology()
@@ -691,6 +875,9 @@ class DeviceSimulator:
 
     def _process_command(self, payload_str: str, start_time_ms: int) -> None:
         """Parses, validates, and routes commands to the state machine."""
+        now = time.time()
+        self.fsm.last_mqtt_activity_time = now
+
         try:
             data = json.loads(payload_str)
         except json.JSONDecodeError as err:
@@ -714,6 +901,12 @@ class DeviceSimulator:
         params = data.get("params", {})
         if not isinstance(params, dict):
             params = {}
+
+        # Fail-Safe check: Reject supervisory commands if Backend / Gateway is disconnected
+        if not self.fsm.is_backend_alive() and action_upper not in ("EMERGENCY_STOP", "INJECT_FAULT", "SET_METRICS"):
+            logger.warning(f"[FAILSAFE] Rejecting supervisory command '{action_upper}' due to backend disconnection.")
+            self.send_ack(command_id, action_upper, "REJECTED", "Supervisory command rejected: Backend/Gateway connection is offline", int(time.time() * 1000) - start_time_ms)
+            return
 
         # 1. SET_RELAY
         if action_upper == "SET_RELAY":
@@ -759,6 +952,7 @@ class DeviceSimulator:
 
     def _handle_fault_injection(self, command_id: str, action: str, params: Dict[str, Any], start_time_ms: int) -> None:
         """Dynamically updates metrics to simulate electrical anomalies and test trip logic."""
+        now = time.time()
         if "voltage_v" in params:
             self.fsm.metrics.voltage_v = float(params["voltage_v"])
         if "current_a" in params:
@@ -769,6 +963,16 @@ class DeviceSimulator:
             self.fsm.metrics.sensor_fault = bool(params["sensor_fault"])
         if "relay_feedback_fault" in params:
             self.fsm.metrics.relay_feedback_fault = bool(params["relay_feedback_fault"])
+        if "mqtt_connected" in params:
+            self.fsm.mqtt_connected = bool(params["mqtt_connected"])
+        if "modbus_connected" in params:
+            self.fsm.modbus_connected = bool(params["modbus_connected"])
+        if "backend_connected" in params:
+            self.fsm.backend_connected = bool(params["backend_connected"])
+        if "sensor_healthy" in params:
+            self.fsm.sensor_healthy = bool(params["sensor_healthy"])
+        if "sensor_stale" in params and params["sensor_stale"]:
+            self.fsm.last_sensor_activity_time = now - (self.fsm.config.sensor_stale_timeout + 5.0)
 
         fault_type = params.get("fault_type", "").upper()
         if fault_type == "OVER_VOLTAGE":
@@ -783,17 +987,38 @@ class DeviceSimulator:
             self.fsm.metrics.temperature_c = float(params.get("value", 85.0))
         elif fault_type == "SENSOR_FAULT":
             self.fsm.metrics.sensor_fault = True
-        elif fault_type == "CLEAR" or fault_type == "NORMAL":
+            self.fsm.sensor_healthy = False
+        elif fault_type == "SENSOR_STALE":
+            self.fsm.last_sensor_activity_time = now - (self.fsm.config.sensor_stale_timeout + 5.0)
+        elif fault_type == "MQTT_LOSS":
+            self.fsm.mqtt_connected = False
+            self.fsm.last_mqtt_activity_time = now - (self.fsm.config.mqtt_timeout + 5.0)
+        elif fault_type == "MODBUS_LOSS":
+            self.fsm.modbus_connected = False
+            self.fsm.last_modbus_activity_time = now - (self.fsm.config.modbus_timeout + 5.0)
+        elif fault_type == "BACKEND_DISCONNECT":
+            self.fsm.backend_connected = False
+            self.fsm.last_backend_activity_time = now - (self.fsm.config.backend_timeout + 5.0)
+        elif fault_type in ("CLEAR", "NORMAL"):
             self.fsm.metrics.voltage_v = 48.0
             self.fsm.metrics.current_a = 8.0 if self.fsm.main_relay == RelayState.CLOSED else 0.0
             self.fsm.metrics.temperature_c = 34.0
             self.fsm.metrics.sensor_fault = False
             self.fsm.metrics.relay_feedback_fault = False
+            self.fsm.mqtt_connected = True
+            self.fsm.modbus_connected = True
+            self.fsm.backend_connected = True
+            self.fsm.sensor_healthy = True
+            self.fsm.last_mqtt_activity_time = now
+            self.fsm.last_modbus_activity_time = now
+            self.fsm.last_backend_activity_time = now
+            self.fsm.last_sensor_activity_time = now
 
         msg = (
-            f"Metrics updated: V={self.fsm.metrics.voltage_v}V, "
+            f"Metrics & Comm Health updated: V={self.fsm.metrics.voltage_v}V, "
             f"I={self.fsm.metrics.current_a}A, T={self.fsm.metrics.temperature_c}°C, "
-            f"SensorFault={self.fsm.metrics.sensor_fault}"
+            f"SensorFresh={self.fsm.is_sensor_fresh()}, MQTTAlive={self.fsm.is_mqtt_alive()}, "
+            f"ModbusAlive={self.fsm.is_modbus_alive()}, BackendAlive={self.fsm.is_backend_alive()}"
         )
         logger.info(f"[SIM_INJECT] {msg}")
         self.send_ack(command_id, action, "SUCCESS", msg, int(time.time() * 1000) - start_time_ms)
@@ -895,6 +1120,15 @@ class DeviceSimulator:
         try:
             while self.running:
                 now = time.time()
+
+                # Sync MQTT connection state
+                self.fsm.mqtt_connected = self.is_connected
+                if self.is_connected:
+                    self.fsm.last_mqtt_activity_time = now
+
+                # Refresh sensor timestamp during normal simulation when sensors are healthy
+                if self.fsm.sensor_healthy and not self.fsm.metrics.sensor_fault and (now - self.fsm.last_sensor_activity_time < self.config.sensor_stale_timeout):
+                    self.fsm.last_sensor_activity_time = now
 
                 # 1. Protection Engine Evaluation Cycle
                 alarm = self.fsm.evaluate_protection_engine()
