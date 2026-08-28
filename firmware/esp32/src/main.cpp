@@ -21,6 +21,8 @@ void printSystemBanner() {
     Serial.printf("Relay Channels  : %d mapped (K1-K15, inactive)\n", NUM_RELAYS);
     Serial.printf("EMQX Broker     : %s:%d\n", MQTT_BROKER_HOST, MQTT_BROKER_PORT);
     Serial.printf("Telemetry Topic : %s\n", MQTT_TOPIC_TELEMETRY);
+    Serial.printf("Command Topic   : %s\n", MQTT_TOPIC_COMMAND);
+    Serial.printf("ACK Topic       : %s\n", MQTT_TOPIC_ACK);
     Serial.printf("Initial State   : %s\n", deviceStateManager.getStateStr());
     Serial.println("==================================================");
 }

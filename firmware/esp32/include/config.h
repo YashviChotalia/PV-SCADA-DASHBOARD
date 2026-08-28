@@ -110,6 +110,8 @@ const uint8_t RELAY_PINS[NUM_RELAYS] = {
 
 // MQTT Topics & Publishing Intervals
 #define MQTT_TOPIC_TELEMETRY "PV/device/" DEVICE_ID "/telemetry"
+#define MQTT_TOPIC_COMMAND   "PV/device/" DEVICE_ID "/command"
+#define MQTT_TOPIC_ACK       "PV/device/" DEVICE_ID "/ack"
 #define MQTT_TELEMETRY_INTERVAL_MS 3000 // Publish every 3 seconds
 #define MQTT_RECONNECT_INTERVAL_MS 5000 // Non-blocking reconnection interval
 #define MQTT_BUFFER_SIZE           1024 // Buffer for multi-panel JSON payloads

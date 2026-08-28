@@ -1,0 +1,940 @@
+#!/usr/bin/env python3
+"""
+PV SCADA - Device Simulator (Phase 2)
+=====================================
+Deterministic device state model, safety & protection engine, and MQTT
+communication layer for the PV SCADA subsystem.
+
+Implements:
+- Full fail-safe state machine (docs/device_protocol.md Section 2)
+- Relay trip table & persistence timing (docs/device_protocol.md Section 3)
+- Automated topology validation (docs/device_protocol.md Section 4)
+- Relay close and fault reset safety interlocks (docs/device_protocol.md Section 5)
+- MQTT Telemetry, State (LWT), Alarm, Command, and ACK contracts (docs/mqtt_contract.md)
+- In-flight fault injection & metric simulation for hardware-in-the-loop / unit testing.
+"""
+
+import argparse
+import json
+import logging
+import os
+import signal
+import sys
+import time
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any, Dict, Optional, Tuple
+
+try:
+    import paho.mqtt.client as mqtt
+except ImportError:
+    print("[ERROR] 'paho-mqtt' library is required to run the simulator. Install via: pip install paho-mqtt", file=sys.stderr)
+    sys.exit(1)
+
+
+# =============================================================================
+# Logging Configuration
+# =============================================================================
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] [%(name)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger("DeviceSimulator")
+
+
+# =============================================================================
+# Documented Enums (docs/device_protocol.md)
+# =============================================================================
+class DeviceState(str, Enum):
+    INITIALIZING = "INITIALIZING"
+    SAFE_STANDBY = "SAFE_STANDBY"
+    RUNNING = "RUNNING"
+    WARNING = "WARNING"
+    FAULT_TRIPPED = "FAULT_TRIPPED"
+    SAFE_SHUTDOWN = "SAFE_SHUTDOWN"
+
+
+class RelayState(str, Enum):
+    OPEN = "OPEN"
+    CLOSED = "CLOSED"
+
+
+class TripStatus(str, Enum):
+    NORMAL = "NORMAL"
+    TRIPPED = "TRIPPED"
+
+
+class AlarmSeverity(str, Enum):
+    WARNING = "WARNING"
+    CRITICAL = "CRITICAL"
+
+
+# =============================================================================
+# Protection Threshold Constants (docs/device_protocol.md Section 3)
+# =============================================================================
+# Over-Voltage: warning > 52.0 V, trip > 58.0 V, persistence 50 ms
+OV_WARN_V = 52.0
+OV_TRIP_V = 58.0
+OV_PERSISTENCE_SEC = 0.050
+
+# Under-Voltage: warning < 36.0 V, trip < 30.0 V, persistence 500 ms
+UV_WARN_V = 36.0
+UV_TRIP_V = 30.0
+UV_PERSISTENCE_SEC = 0.500
+
+# Over-Current: warning > 12.0 A, trip > 15.0 A, persistence 20 ms
+OC_WARN_A = 12.0
+OC_TRIP_A = 15.0
+OC_PERSISTENCE_SEC = 0.020
+
+# Reverse Current: warning < -0.2 A, trip < -0.5 A, persistence 10 ms
+RC_WARN_A = -0.2
+RC_TRIP_A = -0.5
+RC_PERSISTENCE_SEC = 0.010
+
+# Over-Temperature: warning > 65.0 °C, trip > 80.0 °C, persistence 1000 ms
+OT_WARN_C = 65.0
+OT_TRIP_C = 80.0
+OT_PERSISTENCE_SEC = 1.000
+
+# Sensor Fault / Open: persistence 100 ms -> SAFE_SHUTDOWN
+SENSOR_FAULT_PERSISTENCE_SEC = 0.100
+
+# Safe recovery window required before RESET_FAULT is allowed (Section 5.2)
+FAULT_RESET_STABILIZATION_SEC = 3.0
+
+
+# =============================================================================
+# Metrics Data Class
+# =============================================================================
+@dataclass
+class SimulatedMetrics:
+    voltage_v: float = 48.0
+    current_a: float = 0.0
+    power_w: float = 0.0
+    energy_wh: float = 12450.0
+    temperature_c: float = 34.0
+    irradiance_wm2: float = 820.0
+    sensor_fault: bool = False
+    relay_feedback_fault: bool = False
+    rssi: int = -65
+    free_heap_bytes: int = 182420
+
+
+# =============================================================================
+# Simulator Configuration
+# =============================================================================
+class SimulatorConfig:
+    def __init__(
+        self,
+        device_id: str = "ESP32_PV_SCADA_01",
+        broker_host: str = "broker.emqx.io",
+        broker_port: int = 1883,
+        username: str = "",
+        password: str = "",
+        keepalive: int = 30,
+        heartbeat_interval: int = 30,
+        telemetry_interval: float = 1.0,
+        firmware_version: str = "1.0.0-sim",
+        ip_address: str = "127.0.0.1",
+    ):
+        self.device_id = device_id
+        self.broker_host = broker_host
+        self.broker_port = broker_port
+        self.username = username
+        self.password = password
+        self.keepalive = keepalive
+        self.heartbeat_interval = heartbeat_interval
+        self.telemetry_interval = telemetry_interval
+        self.firmware_version = firmware_version
+        self.ip_address = ip_address
+
+        # MQTT Topic Architecture matching docs/mqtt_contract.md
+        self.topic_prefix = f"PV/device/{self.device_id}"
+        self.topic_telemetry = f"{self.topic_prefix}/telemetry"
+        self.topic_state = f"{self.topic_prefix}/state"
+        self.topic_alarm = f"{self.topic_prefix}/alarm"
+        self.topic_command = f"{self.topic_prefix}/command"
+        self.topic_ack = f"{self.topic_prefix}/ack"
+
+
+# =============================================================================
+# Safety & Protection State Machine
+# =============================================================================
+class DeviceStateMachine:
+    """
+    Implements the deterministic fail-safe state machine, topology validation,
+    protection threshold persistence engine, and relay interlocks.
+    """
+
+    def __init__(self, config: SimulatorConfig):
+        self.config = config
+        self.current_state = DeviceState.INITIALIZING
+        self.main_relay = RelayState.OPEN
+        self.aux_relay = RelayState.OPEN
+        self.trip_status = TripStatus.NORMAL
+        self.topology_status = "VALID"
+        self.start_time = time.time()
+        self.last_state_change_time = time.time()
+        self.last_safe_metrics_time = time.time()
+
+        # Simulated Electrical & Environmental Metrics
+        self.metrics = SimulatedMetrics()
+
+        # Persistence Timers for Trip Conditions
+        self._ov_breach_start: Optional[float] = None
+        self._uv_breach_start: Optional[float] = None
+        self._oc_breach_start: Optional[float] = None
+        self._rc_breach_start: Optional[float] = None
+        self._ot_breach_start: Optional[float] = None
+        self._sensor_fault_breach_start: Optional[float] = None
+
+        # Alarm Sequence Counter
+        self._alarm_counter = 0
+
+    def generate_alarm_id(self) -> str:
+        self._alarm_counter += 1
+        date_str = time.strftime("%Y%m%d")
+        return f"ALM-{date_str}-{self._alarm_counter:03d}"
+
+    def update_metrics(self) -> None:
+        """Calculates derived metrics (P = V * I) and basic energy accumulation."""
+        if self.main_relay == RelayState.CLOSED:
+            # If closed and current was 0, establish nominal load current if not overridden
+            if self.metrics.current_a == 0.0 and not self.metrics.sensor_fault:
+                self.metrics.current_a = 8.0
+        else:
+            # Open circuit: no load current
+            if not self.metrics.sensor_fault:
+                self.metrics.current_a = 0.0
+
+        # P = V * I
+        self.metrics.power_w = round(self.metrics.voltage_v * self.metrics.current_a, 2)
+
+    def validate_topology(self) -> Tuple[bool, str]:
+        """
+        Automated Topology Validation Routine (docs/device_protocol.md Section 4):
+        1. Sensor Continuity & Polarity Check (non-negative open-circuit voltage, current ~0 when OPEN).
+        2. Relay Interlock & Feedback Verification.
+        3. ADC & Sensor Bus Health Check.
+        """
+        # 1. Polarity check: Voltage must be non-negative
+        if self.metrics.voltage_v < 0:
+            self.topology_status = "INVALID"
+            return False, "Reverse polarity detected on DC input bus (voltage < 0V)"
+
+        # Open circuit current check: When relay is open, current must be ~0 A
+        if self.main_relay == RelayState.OPEN and abs(self.metrics.current_a) > 0.5:
+            self.topology_status = "INVALID"
+            return False, f"Unexpected current ({self.metrics.current_a}A) detected while main relay is OPEN"
+
+        # 2. Relay feedback check
+        if self.metrics.relay_feedback_fault:
+            self.topology_status = "INVALID"
+            return False, "Relay auxiliary contact feedback mismatch (RELAY_FEEDBACK_FAULT)"
+
+        # 3. Sensor health check
+        if self.metrics.sensor_fault:
+            self.topology_status = "INVALID"
+            return False, "Sensor bus / ADC health check failed (out of range or communication loss)"
+
+        self.topology_status = "VALID"
+        return True, "Topology validation passed"
+
+    def transition_to(self, new_state: DeviceState, reason: str = "") -> bool:
+        """Deterministic state transition logger and handler."""
+        old_state = self.current_state
+        self.current_state = new_state
+        self.last_state_change_time = time.time()
+        logger.info(f"[STATE] Transition: {old_state.value} -> {new_state.value} ({reason})")
+        return True
+
+    def initialize_system(self) -> None:
+        """Startup sequence: INITIALIZING -> SAFE_STANDBY."""
+        logger.info("[INIT] System powering on, running self-test & topology check...")
+        self.main_relay = RelayState.OPEN
+        self.aux_relay = RelayState.OPEN
+        self.trip_status = TripStatus.NORMAL
+
+        valid, reason = self.validate_topology()
+        if not valid:
+            logger.warning(f"[INIT] Initial topology validation failed: {reason}")
+            self.transition_to(DeviceState.SAFE_SHUTDOWN, f"Startup topology failure: {reason}")
+            return
+
+        self.transition_to(DeviceState.SAFE_STANDBY, "Self-test & topology validation passed. Relays in safe OPEN position.")
+
+    def evaluate_protection_engine(self) -> Optional[Dict[str, Any]]:
+        """
+        Evaluates current measurements against the Relay Trip Table (docs/device_protocol.md Section 3)
+        with persistence timing.
+        Returns an alarm payload dict if a trip occurs, otherwise None.
+        """
+        now = time.time()
+        self.update_metrics()
+
+        # If already tripped or in shutdown, do not re-trip
+        if self.current_state in (DeviceState.FAULT_TRIPPED, DeviceState.SAFE_SHUTDOWN, DeviceState.INITIALIZING):
+            return None
+
+        alarm_event = None
+
+        # 1. Over-Voltage Evaluation (Warning > 52V, Trip > 58V, Persistence 50ms)
+        if self.metrics.voltage_v > OV_TRIP_V:
+            if self._ov_breach_start is None:
+                self._ov_breach_start = now
+            elif (now - self._ov_breach_start) >= OV_PERSISTENCE_SEC:
+                alarm_event = self._execute_trip(
+                    alarm_type="OVER_VOLTAGE_TRIP",
+                    description=f"DC voltage exceeded trip threshold of {OV_TRIP_V}V (measured: {self.metrics.voltage_v}V)",
+                    trigger_value=self.metrics.voltage_v,
+                    threshold_value=OV_TRIP_V,
+                )
+        else:
+            self._ov_breach_start = None
+
+        # 2. Under-Voltage Evaluation (Warning < 36V, Trip < 30V, Persistence 500ms)
+        if not alarm_event and self.main_relay == RelayState.CLOSED:
+            if self.metrics.voltage_v < UV_TRIP_V:
+                if self._uv_breach_start is None:
+                    self._uv_breach_start = now
+                elif (now - self._uv_breach_start) >= UV_PERSISTENCE_SEC:
+                    alarm_event = self._execute_trip(
+                        alarm_type="UNDER_VOLTAGE_TRIP",
+                        description=f"DC voltage dropped below trip threshold of {UV_TRIP_V}V (measured: {self.metrics.voltage_v}V)",
+                        trigger_value=self.metrics.voltage_v,
+                        threshold_value=UV_TRIP_V,
+                    )
+            else:
+                self._uv_breach_start = None
+
+        # 3. Over-Current Evaluation (Warning > 12A, Trip > 15A, Persistence 20ms)
+        if not alarm_event and self.metrics.current_a > OC_TRIP_A:
+            if self._oc_breach_start is None:
+                self._oc_breach_start = now
+            elif (now - self._oc_breach_start) >= OC_PERSISTENCE_SEC:
+                alarm_event = self._execute_trip(
+                    alarm_type="OVER_CURRENT_TRIP",
+                    description=f"DC current exceeded trip threshold of {OC_TRIP_A}A (measured: {self.metrics.current_a}A)",
+                    trigger_value=self.metrics.current_a,
+                    threshold_value=OC_TRIP_A,
+                )
+        else:
+            self._oc_breach_start = None
+
+        # 4. Reverse-Current Evaluation (Warning < -0.2A, Trip < -0.5A, Persistence 10ms)
+        if not alarm_event and self.metrics.current_a < RC_TRIP_A:
+            if self._rc_breach_start is None:
+                self._rc_breach_start = now
+            elif (now - self._rc_breach_start) >= RC_PERSISTENCE_SEC:
+                alarm_event = self._execute_trip(
+                    alarm_type="REVERSE_CURRENT_TRIP",
+                    description=f"Reverse DC current exceeded trip threshold of {RC_TRIP_A}A (measured: {self.metrics.current_a}A)",
+                    trigger_value=self.metrics.current_a,
+                    threshold_value=RC_TRIP_A,
+                )
+        else:
+            self._rc_breach_start = None
+
+        # 5. Over-Temperature Evaluation (Warning > 65°C, Trip > 80°C, Persistence 1000ms)
+        if not alarm_event and self.metrics.temperature_c > OT_TRIP_C:
+            if self._ot_breach_start is None:
+                self._ot_breach_start = now
+            elif (now - self._ot_breach_start) >= OT_PERSISTENCE_SEC:
+                alarm_event = self._execute_trip(
+                    alarm_type="OVER_TEMPERATURE_TRIP",
+                    description=f"Internal temperature exceeded trip threshold of {OT_TRIP_C}°C (measured: {self.metrics.temperature_c}°C)",
+                    trigger_value=self.metrics.temperature_c,
+                    threshold_value=OT_TRIP_C,
+                )
+        else:
+            self._ot_breach_start = None
+
+        # 6. Sensor Fault Evaluation (Persistence 100ms -> SAFE_SHUTDOWN)
+        if not alarm_event and self.metrics.sensor_fault:
+            if self._sensor_fault_breach_start is None:
+                self._sensor_fault_breach_start = now
+            elif (now - self._sensor_fault_breach_start) >= SENSOR_FAULT_PERSISTENCE_SEC:
+                alarm_event = self._execute_sensor_fault_trip()
+        else:
+            self._sensor_fault_breach_start = None
+
+        # Warning State Transitions (if not tripped)
+        if not alarm_event and self.current_state in (DeviceState.RUNNING, DeviceState.WARNING):
+            is_warning = (
+                self.metrics.voltage_v > OV_WARN_V
+                or (self.main_relay == RelayState.CLOSED and self.metrics.voltage_v < UV_WARN_V)
+                or self.metrics.current_a > OC_WARN_A
+                or self.metrics.current_a < RC_WARN_A
+                or self.metrics.temperature_c > OT_WARN_C
+            )
+
+            if is_warning and self.current_state == DeviceState.RUNNING:
+                self.transition_to(DeviceState.WARNING, "Measurement reached warning threshold")
+            elif not is_warning and self.current_state == DeviceState.WARNING:
+                self.transition_to(DeviceState.RUNNING, "All metrics returned to safe normal range")
+
+        # Track safe window for RESET_FAULT eligibility
+        if (
+            UV_WARN_V <= self.metrics.voltage_v <= OV_WARN_V
+            and RC_WARN_A <= self.metrics.current_a <= OC_WARN_A
+            and self.metrics.temperature_c <= OT_WARN_C
+            and not self.metrics.sensor_fault
+        ):
+            if self._ov_breach_start is None and self._uv_breach_start is None:
+                # Keep safe timestamp alive
+                pass
+        else:
+            self.last_safe_metrics_time = now
+
+        return alarm_event
+
+    def _execute_trip(self, alarm_type: str, description: str, trigger_value: float, threshold_value: float) -> Dict[str, Any]:
+        """Trips the hardware: forces relays OPEN and transitions to FAULT_TRIPPED."""
+        self.main_relay = RelayState.OPEN
+        self.aux_relay = RelayState.OPEN
+        self.trip_status = TripStatus.TRIPPED
+        self.transition_to(DeviceState.FAULT_TRIPPED, f"PROTECTION TRIP: {alarm_type}")
+
+        alarm_payload = {
+            "deviceId": self.config.device_id,
+            "alarmId": self.generate_alarm_id(),
+            "timestamp": int(time.time()),
+            "severity": AlarmSeverity.CRITICAL.value,
+            "alarm_type": alarm_type,
+            "description": description,
+            "source": "TRIP_TABLE_PROTECTION",
+            "trigger_value": trigger_value,
+            "threshold_value": threshold_value,
+            "action_taken": "RELAY_FORCE_OPENED",
+            "resulting_state": DeviceState.FAULT_TRIPPED.value,
+        }
+        return alarm_payload
+
+    def _execute_sensor_fault_trip(self) -> Dict[str, Any]:
+        """Critical sensor failure: forces relays OPEN and transitions to SAFE_SHUTDOWN."""
+        self.main_relay = RelayState.OPEN
+        self.aux_relay = RelayState.OPEN
+        self.transition_to(DeviceState.SAFE_SHUTDOWN, "CRITICAL: Sensor acquisition failure / out of range")
+
+        alarm_payload = {
+            "deviceId": self.config.device_id,
+            "alarmId": self.generate_alarm_id(),
+            "timestamp": int(time.time()),
+            "severity": AlarmSeverity.CRITICAL.value,
+            "alarm_type": "SENSOR_FAULT_TRIP",
+            "description": "ADC / Sensor measurement out of range or communication loss",
+            "source": "SENSOR_ACQUISITION_HEALTH",
+            "trigger_value": 0.0,
+            "threshold_value": 0.0,
+            "action_taken": "RELAY_FORCE_OPENED",
+            "resulting_state": DeviceState.SAFE_SHUTDOWN.value,
+        }
+        return alarm_payload
+
+    def handle_set_relay(self, relay_id: str, target_state_str: str) -> Tuple[str, str]:
+        """
+        Evaluates relay actuation against protection interlocks (docs/device_protocol.md Section 5.1).
+        """
+        normalized_state = target_state_str.upper()
+        if normalized_state in ("CLOSE", "CLOSED"):
+            target_relay = RelayState.CLOSED
+        elif normalized_state == "OPEN":
+            target_relay = RelayState.OPEN
+        else:
+            return "INVALID_PARAMS", f"Invalid target_state '{target_state_str}' (must be OPEN or CLOSE)"
+
+        if target_relay == RelayState.CLOSED:
+            # Interlock 1: Forbidden device states
+            if self.current_state in (DeviceState.FAULT_TRIPPED, DeviceState.SAFE_SHUTDOWN, DeviceState.INITIALIZING):
+                return "REJECTED", f"Interlock Active: Cannot close relay while device is in {self.current_state.value} state"
+
+            # Interlock 2: Topology validation check
+            is_valid_topo, topo_reason = self.validate_topology()
+            if not is_valid_topo:
+                return "REJECTED", f"Interlock Active: Topology validation failed ({topo_reason})"
+
+            # Interlock 3: Parametric boundary checks (cannot close into an active warning or trip level)
+            if self.metrics.voltage_v > OV_WARN_V:
+                return "REJECTED", f"Interlock Active: Voltage ({self.metrics.voltage_v}V) exceeds safe closing limit ({OV_WARN_V}V)"
+            if self.metrics.voltage_v < UV_WARN_V:
+                return "REJECTED", f"Interlock Active: Voltage ({self.metrics.voltage_v}V) is below safe closing limit ({UV_WARN_V}V)"
+            if self.metrics.temperature_c > OT_WARN_C:
+                return "REJECTED", f"Interlock Active: Temperature ({self.metrics.temperature_c}°C) exceeds safe closing limit ({OT_WARN_C}°C)"
+
+            # All interlocks passed: Close relay and enter RUNNING
+            self.main_relay = RelayState.CLOSED
+            self.aux_relay = RelayState.CLOSED
+            self.transition_to(DeviceState.RUNNING, f"Relay {relay_id} closed by command")
+            return "SUCCESS", f"Relay {relay_id} successfully closed. System transitioned to RUNNING."
+
+        else:
+            # OPEN command: Always permitted
+            self.main_relay = RelayState.OPEN
+            if self.current_state == DeviceState.RUNNING or self.current_state == DeviceState.WARNING:
+                self.transition_to(DeviceState.SAFE_STANDBY, f"Relay {relay_id} opened by command")
+            return "SUCCESS", f"Relay {relay_id} successfully opened."
+
+    def handle_emergency_stop(self) -> Tuple[str, str]:
+        """E-Stop safety action: Forces relays OPEN and moves to SAFE_SHUTDOWN."""
+        self.main_relay = RelayState.OPEN
+        self.aux_relay = RelayState.OPEN
+        self.transition_to(DeviceState.SAFE_SHUTDOWN, "Emergency Stop triggered")
+        return "SUCCESS", "Emergency Stop executed. Relays forced OPEN. System entered SAFE_SHUTDOWN."
+
+    def handle_reset_fault(self) -> Tuple[str, str]:
+        """
+        Fault reset handling per documented policy (docs/device_protocol.md Section 5.2):
+        - Only transitions FAULT_TRIPPED -> SAFE_STANDBY if operating metrics are safe for 3s.
+        """
+        now = time.time()
+        if self.current_state == DeviceState.FAULT_TRIPPED:
+            # Verify measurements are within safe window
+            if (
+                self.metrics.voltage_v > OV_WARN_V
+                or self.metrics.voltage_v < UV_WARN_V
+                or self.metrics.current_a > OC_WARN_A
+                or self.metrics.current_a < RC_WARN_A
+                or self.metrics.temperature_c > OT_WARN_C
+                or self.metrics.sensor_fault
+            ):
+                return "REJECTED", "Cannot reset fault: Operating metrics are still outside safe thresholds."
+
+            if (now - self.last_safe_metrics_time) < FAULT_RESET_STABILIZATION_SEC:
+                remaining = round(FAULT_RESET_STABILIZATION_SEC - (now - self.last_safe_metrics_time), 1)
+                return "REJECTED", f"Cannot reset fault: Awaiting metric stabilization window ({remaining}s remaining)."
+
+            self.trip_status = TripStatus.NORMAL
+            self.transition_to(DeviceState.SAFE_STANDBY, "Fault cleared by operator after metric verification")
+            return "SUCCESS", "Fault reset acknowledged. System transitioned to SAFE_STANDBY."
+
+        elif self.current_state == DeviceState.SAFE_SHUTDOWN:
+            return "REJECTED", "Cannot reset fault from SAFE_SHUTDOWN (requires system restart/clearing E-Stop)."
+        else:
+            return "SUCCESS", f"No active fault present; device remains in {self.current_state.value}."
+
+    def handle_reboot(self) -> Tuple[str, str]:
+        """Simulates software reboot lifecycle: INITIALIZING -> SAFE_STANDBY."""
+        logger.info("[SYSTEM] Reboot command initiated...")
+        self.main_relay = RelayState.OPEN
+        self.aux_relay = RelayState.OPEN
+        self.current_state = DeviceState.INITIALIZING
+        time.sleep(0.3)
+        self.initialize_system()
+        return "SUCCESS", "Device reboot completed successfully. System returned to SAFE_STANDBY."
+
+    def get_state_payload(self, is_online: bool = True) -> Dict[str, Any]:
+        """Generates the documented state JSON payload (docs/mqtt_contract.md Section 3.2)."""
+        now = int(time.time())
+        if not is_online:
+            return {
+                "deviceId": self.config.device_id,
+                "connection": "OFFLINE",
+                "state": "DISCONNECTED",
+                "timestamp": now,
+            }
+
+        return {
+            "deviceId": self.config.device_id,
+            "timestamp": now,
+            "state": self.current_state.value,
+            "relay": {
+                "main_relay": self.main_relay.value,
+                "aux_relay": self.aux_relay.value,
+                "trip_status": self.trip_status.value,
+            },
+            "topology_status": self.topology_status,
+            "firmware_version": self.config.firmware_version,
+            "ip_address": self.config.ip_address,
+            "connection": "ONLINE",
+        }
+
+    def get_telemetry_payload(self) -> Dict[str, Any]:
+        """Generates the documented telemetry JSON payload (docs/mqtt_contract.md Section 3.1)."""
+        now = int(time.time())
+        uptime = int(time.time() - self.start_time)
+        return {
+            "deviceId": self.config.device_id,
+            "timestamp": now,
+            "metrics": {
+                "voltage_v": round(self.metrics.voltage_v, 2),
+                "current_a": round(self.metrics.current_a, 3),
+                "power_w": round(self.metrics.power_w, 2),
+                "energy_wh": round(self.metrics.energy_wh, 1),
+                "temperature_c": round(self.metrics.temperature_c, 1),
+                "irradiance_wm2": round(self.metrics.irradiance_wm2, 1),
+            },
+            "diagnostics": {
+                "rssi": self.metrics.rssi,
+                "free_heap_bytes": self.metrics.free_heap_bytes,
+                "uptime_seconds": uptime,
+            },
+        }
+
+
+# =============================================================================
+# Device Simulator MQTT Client (Phase 2)
+# =============================================================================
+class DeviceSimulator:
+    def __init__(self, config: SimulatorConfig):
+        self.config = config
+        self.fsm = DeviceStateMachine(config)
+        self.client: Optional[mqtt.Client] = None
+        self.is_connected = False
+        self.running = False
+        self.last_heartbeat_time = 0.0
+        self.last_telemetry_time = 0.0
+
+    def _setup_client(self) -> None:
+        """Initializes the Paho MQTT client with LWT and callbacks."""
+        client_id = f"{self.config.device_id}_SIM_{int(time.time())}"
+
+        try:
+            self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id)
+        except AttributeError:
+            self.client = mqtt.Client(client_id=client_id)
+
+        if self.config.username:
+            self.client.username_pw_set(self.config.username, self.config.password)
+
+        # Last Will and Testament (LWT) per docs/mqtt_contract.md Section 3.2
+        lwt_payload = json.dumps(self.fsm.get_state_payload(is_online=False))
+        self.client.will_set(
+            topic=self.config.topic_state,
+            payload=lwt_payload,
+            qos=1,
+            retain=True,
+        )
+
+        self.client.on_connect = self._on_connect
+        self.client.on_disconnect = self._on_disconnect
+        self.client.on_message = self._on_message
+
+    def _on_connect(self, client: Any, userdata: Any, flags: Any, rc: Any, *args: Any) -> None:
+        rc_code = rc if isinstance(rc, int) else getattr(rc, "value", rc)
+        if rc_code == 0:
+            self.is_connected = True
+            logger.info(f"[MQTT] Connected to EMQX Broker ({self.config.broker_host}:{self.config.broker_port})")
+
+            # Subscribe to command topic with QoS 1
+            self.client.subscribe(self.config.topic_command, qos=1)
+            logger.info(f"[MQTT] Subscribed to Command Topic: {self.config.topic_command}")
+
+            # Publish initial device state (Retained, QoS 1)
+            self.publish_state()
+        else:
+            logger.error(f"[MQTT] Connection failed with return code: {rc_code}")
+
+    def _on_disconnect(self, client: Any, userdata: Any, *args: Any) -> None:
+        self.is_connected = False
+        logger.warning("[MQTT] Disconnected from EMQX broker.")
+
+    def _on_message(self, client: Any, userdata: Any, msg: Any) -> None:
+        start_time_ms = int(time.time() * 1000)
+        topic = msg.topic
+        payload_str = msg.payload.decode("utf-8", errors="ignore")
+
+        logger.info(f"[MQTT] Inbound message on '{topic}': {payload_str}")
+
+        if topic == self.config.topic_command:
+            self._process_command(payload_str, start_time_ms)
+
+    def _process_command(self, payload_str: str, start_time_ms: int) -> None:
+        """Parses, validates, and routes commands to the state machine."""
+        try:
+            data = json.loads(payload_str)
+        except json.JSONDecodeError as err:
+            logger.error(f"[COMMAND] Malformed JSON: {err}")
+            self.send_ack("UNKNOWN", "UNKNOWN", "INVALID_PARAMS", f"Malformed JSON: {err}", int(time.time() * 1000) - start_time_ms)
+            return
+
+        command_id = data.get("commandId")
+        if not command_id or not isinstance(command_id, str):
+            logger.error("[COMMAND] Missing or invalid commandId")
+            self.send_ack("UNKNOWN", "UNKNOWN", "INVALID_PARAMS", "Missing or empty commandId", int(time.time() * 1000) - start_time_ms)
+            return
+
+        action = data.get("type") or data.get("action")
+        if not action or not isinstance(action, str):
+            logger.error(f"[COMMAND] Missing action/type in command {command_id}")
+            self.send_ack(command_id, "UNKNOWN", "INVALID_PARAMS", "Missing command action/type field", int(time.time() * 1000) - start_time_ms)
+            return
+
+        action_upper = action.upper()
+        params = data.get("params", {})
+        if not isinstance(params, dict):
+            params = {}
+
+        # 1. SET_RELAY
+        if action_upper == "SET_RELAY":
+            relay_id = params.get("relay_id") or params.get("relayId") or data.get("relay_id") or "main_relay"
+            target_state = params.get("target_state") or params.get("state") or data.get("target_state") or ""
+
+            if not target_state:
+                self.send_ack(command_id, action_upper, "INVALID_PARAMS", "SET_RELAY requires target_state (OPEN or CLOSE)", int(time.time() * 1000) - start_time_ms)
+                return
+
+            status, message = self.fsm.handle_set_relay(relay_id, target_state)
+            self.send_ack(command_id, action_upper, status, message, int(time.time() * 1000) - start_time_ms)
+            if status == "SUCCESS":
+                self.publish_state()
+
+        # 2. EMERGENCY_STOP
+        elif action_upper == "EMERGENCY_STOP":
+            status, message = self.fsm.handle_emergency_stop()
+            self.send_ack(command_id, action_upper, status, message, int(time.time() * 1000) - start_time_ms)
+            self.publish_state()
+
+        # 3. RESET_FAULT
+        elif action_upper == "RESET_FAULT":
+            status, message = self.fsm.handle_reset_fault()
+            self.send_ack(command_id, action_upper, status, message, int(time.time() * 1000) - start_time_ms)
+            if status == "SUCCESS":
+                self.publish_state()
+
+        # 4. REBOOT
+        elif action_upper == "REBOOT":
+            status, message = self.fsm.handle_reboot()
+            self.send_ack(command_id, action_upper, status, message, int(time.time() * 1000) - start_time_ms)
+            self.publish_state()
+
+        # 5. INJECT_FAULT / SET_METRICS (Simulation & Testing Hook)
+        elif action_upper in ("INJECT_FAULT", "SET_METRICS"):
+            self._handle_fault_injection(command_id, action_upper, params, start_time_ms)
+
+        # Unsupported command
+        else:
+            logger.warning(f"[COMMAND] Unsupported action '{action}'")
+            self.send_ack(command_id, action, "INVALID_PARAMS", f"Unsupported command action '{action}'", int(time.time() * 1000) - start_time_ms)
+
+    def _handle_fault_injection(self, command_id: str, action: str, params: Dict[str, Any], start_time_ms: int) -> None:
+        """Dynamically updates metrics to simulate electrical anomalies and test trip logic."""
+        if "voltage_v" in params:
+            self.fsm.metrics.voltage_v = float(params["voltage_v"])
+        if "current_a" in params:
+            self.fsm.metrics.current_a = float(params["current_a"])
+        if "temperature_c" in params:
+            self.fsm.metrics.temperature_c = float(params["temperature_c"])
+        if "sensor_fault" in params:
+            self.fsm.metrics.sensor_fault = bool(params["sensor_fault"])
+        if "relay_feedback_fault" in params:
+            self.fsm.metrics.relay_feedback_fault = bool(params["relay_feedback_fault"])
+
+        fault_type = params.get("fault_type", "").upper()
+        if fault_type == "OVER_VOLTAGE":
+            self.fsm.metrics.voltage_v = float(params.get("value", 60.0))
+        elif fault_type == "UNDER_VOLTAGE":
+            self.fsm.metrics.voltage_v = float(params.get("value", 25.0))
+        elif fault_type == "OVER_CURRENT":
+            self.fsm.metrics.current_a = float(params.get("value", 18.0))
+        elif fault_type == "REVERSE_CURRENT":
+            self.fsm.metrics.current_a = float(params.get("value", -1.0))
+        elif fault_type == "OVER_TEMPERATURE":
+            self.fsm.metrics.temperature_c = float(params.get("value", 85.0))
+        elif fault_type == "SENSOR_FAULT":
+            self.fsm.metrics.sensor_fault = True
+        elif fault_type == "CLEAR" or fault_type == "NORMAL":
+            self.fsm.metrics.voltage_v = 48.0
+            self.fsm.metrics.current_a = 8.0 if self.fsm.main_relay == RelayState.CLOSED else 0.0
+            self.fsm.metrics.temperature_c = 34.0
+            self.fsm.metrics.sensor_fault = False
+            self.fsm.metrics.relay_feedback_fault = False
+
+        msg = (
+            f"Metrics updated: V={self.fsm.metrics.voltage_v}V, "
+            f"I={self.fsm.metrics.current_a}A, T={self.fsm.metrics.temperature_c}°C, "
+            f"SensorFault={self.fsm.metrics.sensor_fault}"
+        )
+        logger.info(f"[SIM_INJECT] {msg}")
+        self.send_ack(command_id, action, "SUCCESS", msg, int(time.time() * 1000) - start_time_ms)
+
+    def publish_state(self) -> bool:
+        """Publishes device state to PV/device/{deviceId}/state (Retained, QoS 1)."""
+        if not self.client or not self.is_connected:
+            return False
+
+        payload = json.dumps(self.fsm.get_state_payload(is_online=True))
+        result = self.client.publish(self.config.topic_state, payload, qos=1, retain=True)
+        success = (result.rc == mqtt.MQTT_ERR_SUCCESS)
+
+        if success:
+            logger.info(f"[MQTT] State published to '{self.config.topic_state}': {payload}")
+        else:
+            logger.error(f"[MQTT] Failed to publish state to '{self.config.topic_state}'")
+
+        self.last_heartbeat_time = time.time()
+        return success
+
+    def publish_alarm(self, alarm_payload: Dict[str, Any]) -> bool:
+        """Publishes an alarm event to PV/device/{deviceId}/alarm (QoS 1, Non-retained)."""
+        if not self.client or not self.is_connected:
+            return False
+
+        payload_json = json.dumps(alarm_payload)
+        result = self.client.publish(self.config.topic_alarm, payload_json, qos=1, retain=False)
+        success = (result.rc == mqtt.MQTT_ERR_SUCCESS)
+
+        if success:
+            logger.warning(f"[MQTT] ALARM published to '{self.config.topic_alarm}': {payload_json}")
+        else:
+            logger.error(f"[MQTT] Failed to publish alarm to '{self.config.topic_alarm}'")
+
+        return success
+
+    def publish_telemetry(self) -> bool:
+        """Publishes telemetry metrics to PV/device/{deviceId}/telemetry (QoS 0/1)."""
+        if not self.client or not self.is_connected:
+            return False
+
+        payload = json.dumps(self.fsm.get_telemetry_payload())
+        result = self.client.publish(self.config.topic_telemetry, payload, qos=0, retain=False)
+        success = (result.rc == mqtt.MQTT_ERR_SUCCESS)
+
+        self.last_telemetry_time = time.time()
+        return success
+
+    def send_ack(self, command_id: str, action: str, status: str, message: str, execution_time_ms: int) -> bool:
+        """Publishes ACK to PV/device/{deviceId}/ack (QoS 1, Non-retained)."""
+        if not self.client or not self.is_connected:
+            return False
+
+        ack_payload = {
+            "commandId": command_id,
+            "deviceId": self.config.device_id,
+            "timestamp": int(time.time()),
+            "status": status,
+            "action": action,
+            "message": message,
+            "execution_time_ms": execution_time_ms,
+            "current_state": self.fsm.current_state.value,
+        }
+
+        payload_json = json.dumps(ack_payload)
+        result = self.client.publish(self.config.topic_ack, payload_json, qos=1, retain=False)
+        success = (result.rc == mqtt.MQTT_ERR_SUCCESS)
+
+        if success:
+            logger.info(f"[MQTT] ACK published to '{self.config.topic_ack}': {payload_json}")
+        else:
+            logger.error(f"[MQTT] Failed to publish ACK to '{self.config.topic_ack}'")
+
+        return success
+
+    def start(self) -> None:
+        """Starts network loop, protection evaluation cycle, and telemetry publishing."""
+        logger.info("==================================================")
+        logger.info("   PV SCADA - DEVICE SIMULATOR (PHASE 2 ENGINE)   ")
+        logger.info("==================================================")
+        logger.info(f"Device ID       : {self.config.device_id}")
+        logger.info(f"EMQX Broker     : {self.config.broker_host}:{self.config.broker_port}")
+        logger.info(f"State Topic     : {self.config.topic_state} (Retained)")
+        logger.info(f"Telemetry Topic : {self.config.topic_telemetry}")
+        logger.info(f"Alarm Topic     : {self.config.topic_alarm}")
+        logger.info(f"Command Topic   : {self.config.topic_command}")
+        logger.info(f"ACK Topic       : {self.config.topic_ack}")
+        logger.info("==================================================")
+
+        self._setup_client()
+        self.fsm.initialize_system()
+
+        self.running = True
+        logger.info(f"[NETWORK] Connecting to broker {self.config.broker_host}:{self.config.broker_port}...")
+        self.client.connect_async(self.config.broker_host, self.config.broker_port, self.config.keepalive)
+        self.client.loop_start()
+
+        try:
+            while self.running:
+                now = time.time()
+
+                # 1. Protection Engine Evaluation Cycle
+                alarm = self.fsm.evaluate_protection_engine()
+                if alarm:
+                    self.publish_alarm(alarm)
+                    self.publish_state()
+
+                # 2. Periodic Telemetry Publishing (Default: 1.0s / 1Hz in RUNNING/STANDBY)
+                if self.is_connected and (now - self.last_telemetry_time >= self.config.telemetry_interval):
+                    self.publish_telemetry()
+
+                # 3. Periodic Heartbeat State Publish (30s)
+                if self.is_connected and (now - self.last_heartbeat_time >= self.config.heartbeat_interval):
+                    self.publish_state()
+
+                # High-frequency loop for accurate sub-second persistence evaluation
+                time.sleep(0.01)
+
+        except KeyboardInterrupt:
+            logger.info("[SYSTEM] Shutdown signal received (Ctrl+C).")
+        finally:
+            self.stop()
+
+    def stop(self) -> None:
+        """Gracefully disconnects and marks offline in state topic."""
+        self.running = False
+        if self.client and self.is_connected:
+            logger.info("[CLEANUP] Publishing offline state and disconnecting...")
+            offline_payload = json.dumps(self.fsm.get_state_payload(is_online=False))
+            self.client.publish(self.config.topic_state, offline_payload, qos=1, retain=True)
+            time.sleep(0.2)
+            self.client.loop_stop()
+            self.client.disconnect()
+        logger.info("[SYSTEM] Device simulator stopped.")
+
+
+# =============================================================================
+# CLI Entry Point & Quick Self-Test Mode
+# =============================================================================
+def main():
+    parser = argparse.ArgumentParser(description="PV SCADA - Device Simulator (Phase 2 Safety Engine)")
+    parser.add_argument("--device-id", type=str, default=os.getenv("DEVICE_ID", "ESP32_PV_SCADA_01"), help="Unique device ID")
+    parser.add_argument("--broker", type=str, default=os.getenv("MQTT_BROKER_HOST", "broker.emqx.io"), help="EMQX Broker hostname or IP")
+    parser.add_argument("--port", type=int, default=int(os.getenv("MQTT_BROKER_PORT", "1883")), help="EMQX Broker port")
+    parser.add_argument("--user", type=str, default=os.getenv("MQTT_CLIENT_USER", ""), help="MQTT username (optional)")
+    parser.add_argument("--password", type=str, default=os.getenv("MQTT_CLIENT_PASS", ""), help="MQTT password (optional)")
+    parser.add_argument("--heartbeat", type=int, default=30, help="Heartbeat interval in seconds")
+    parser.add_argument("--telemetry-rate", type=float, default=1.0, help="Telemetry publishing interval in seconds")
+    parser.add_argument("--inject-fault", type=str, default="", help="Initial fault to inject (OVER_VOLTAGE, UNDER_VOLTAGE, OVER_CURRENT, REVERSE_CURRENT, OVER_TEMPERATURE, SENSOR_FAULT)")
+
+    args = parser.parse_args()
+
+    config = SimulatorConfig(
+        device_id=args.device_id,
+        broker_host=args.broker,
+        broker_port=args.port,
+        username=args.user,
+        password=args.password,
+        heartbeat_interval=args.heartbeat,
+        telemetry_interval=args.telemetry_rate,
+    )
+
+    simulator = DeviceSimulator(config)
+
+    if args.inject_fault:
+        fault_name = args.inject_fault.upper()
+        logger.warning(f"[STARTUP] Injecting fault scenario: {fault_name}")
+        if fault_name == "OVER_VOLTAGE":
+            simulator.fsm.metrics.voltage_v = 60.0
+        elif fault_name == "UNDER_VOLTAGE":
+            simulator.fsm.metrics.voltage_v = 25.0
+        elif fault_name == "OVER_CURRENT":
+            simulator.fsm.metrics.current_a = 18.0
+        elif fault_name == "REVERSE_CURRENT":
+            simulator.fsm.metrics.current_a = -1.0
+        elif fault_name == "OVER_TEMPERATURE":
+            simulator.fsm.metrics.temperature_c = 85.0
+        elif fault_name == "SENSOR_FAULT":
+            simulator.fsm.metrics.sensor_fault = True
+
+    def handle_signal(sig, frame):
+        simulator.stop()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+
+    simulator.start()
+
+
+if __name__ == "__main__":
+    main()

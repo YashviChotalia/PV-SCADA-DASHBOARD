@@ -7,6 +7,7 @@
 #include <ArduinoJson.h>
 #include "config.h"
 #include "sensor_manager.h"
+#include "device_state.h"
 
 // =============================================================================
 // MQTT Client Manager Class
@@ -41,6 +42,24 @@ public:
     void buildTelemetryJson(const SensorManager &sensors, String &output);
 
     /**
+     * @brief Inbound MQTT message dispatcher.
+     * @param topic Topic on which message arrived.
+     * @param payload Raw payload bytes.
+     * @param length Number of payload bytes.
+     */
+    void handleIncomingMessage(char* topic, byte* payload, unsigned int length);
+
+    /**
+     * @brief Formats and publishes an ACK response payload to the ACK topic.
+     * @param commandId ID of the inbound command.
+     * @param action Command type/action.
+     * @param status Status string (SUCCESS, REJECTED, FAILED, INVALID_PARAMS).
+     * @param message Human-readable detail message.
+     * @param executionTimeMs Time elapsed during command processing in milliseconds.
+     */
+    bool sendAck(const char* commandId, const char* action, const char* status, const char* message, uint32_t executionTimeMs);
+
+    /**
      * @brief Network and broker connection status queries.
      */
     bool isWifiConnected() const;
@@ -56,6 +75,8 @@ private:
 
     void connectWifi();
     bool connectMqtt();
+    void subscribeTopics();
+    void processCommand(const char* jsonStr, uint32_t startTimeMs);
 };
 
 extern MqttClientManager mqttClientManager;
