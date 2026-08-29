@@ -27,6 +27,11 @@ yarn-error.log*
 *.swp
 *.swo
 
+# PlatformIO & Python
+.pio/
+__pycache__/
+*.pyc
+
 # TypeScript cache
 *.tsbuildinfo
 next-env.d.ts
